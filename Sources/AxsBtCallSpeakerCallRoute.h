@@ -38,7 +38,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 切换到手机内置听筒。
 - (BOOL)pickReceiverWithMessage:(NSString * _Nullable * _Nullable)message;
 
-/// 当前 pickedRoute 是否为内置扬声器 / 听筒（用于切换后验证与摇一摇判断）。
+/// 强制发起 pickRoute:（即使 TU 报告当前已 picked 也再次调用）。
+/// 通话建立初期系统会把路由回拉到蓝牙 HFP，需要在接通窗口内反复强制指定目标路由。
+- (BOOL)forcePickSpeakerWithMessage:(NSString * _Nullable * _Nullable)message;
+- (BOOL)forcePickReceiverWithMessage:(NSString * _Nullable * _Nullable)message;
+
+/// 当前 pickedRoute 是否为内置扬声器 / 听筒（仅作诊断；实际音频输出以 AVAudioSession 为准）。
 - (BOOL)isSpeakerPicked;
 - (BOOL)isReceiverPicked;
 

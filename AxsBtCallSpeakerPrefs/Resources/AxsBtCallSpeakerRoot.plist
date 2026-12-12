@@ -56,41 +56,6 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>通话中手势</string>
-			<key>footerText</key>
-			<string>通话过程中摇一摇手机，可在“扬声器免提”和“手机听筒”之间手动切换。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>摇一摇切换免提</string>
-			<key>key</key>
-			<string>shakeToToggle</string>
-			<key>defaults</key>
-			<string>com.axs.btcallspeaker</string>
-			<key>default</key>
-			<false/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>摇一摇灵敏度</string>
-			<key>action</key>
-			<string>axs_btcs_chooseSensitivity:</string>
-			<key>key</key>
-			<string>shakeSensitivity</string>
-			<key>defaults</key>
-			<string>com.axs.btcallspeaker</string>
-			<key>default</key>
-			<string>normal</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
 			<string>诊断与日志</string>
 		</dict>
 		<dict>
@@ -117,7 +82,7 @@
 			<key>key</key>
 			<string>version</string>
 			<key>default</key>
-			<string>1.2.2</string>
+			<string>1.2.3</string>
 		</dict>
 
 	</array>

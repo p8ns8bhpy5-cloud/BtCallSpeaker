@@ -235,7 +235,7 @@ static Class axs_cr_resolveCallCenterClass(NSString * _Nullable *outName) {
     return nil;
 }
 
-- (BOOL)axs_pickSpeaker:(BOOL)speaker message:(NSString * _Nullable * _Nullable)message {
+- (BOOL)axs_pickSpeaker:(BOOL)speaker force:(BOOL)force message:(NSString * _Nullable * _Nullable)message {
     NSMutableArray<NSString *> *log = [NSMutableArray array];
     @try {
         id rc = [self routeController];
@@ -254,7 +254,8 @@ static Class axs_cr_resolveCallCenterClass(NSString * _Nullable *outName) {
             return NO;
         }
 
-        if (picked && [picked isEqual:target]) {
+        // 非强制模式下，TU 已 picked 到目标路由则跳过；强制模式（接通窗口对抗系统回拉）下每次都真正调用。
+        if (!force && picked && [picked isEqual:target]) {
             [log addObject:[NSString stringWithFormat:@"当前已是%@，无需重复 pick：%@",
                             speaker ? @"扬声器" : @"听筒", [self axs_routeDescription:target]]];
             if (message) *message = [log componentsJoinedByString:@"\n"];
@@ -262,7 +263,8 @@ static Class axs_cr_resolveCallCenterClass(NSString * _Nullable *outName) {
         }
 
         axs_cr_msgArg(rc, @selector(pickRoute:), target);
-        [log addObject:[NSString stringWithFormat:@"已调用 pickRoute: → %@", [self axs_routeDescription:target]]];
+        [log addObject:[NSString stringWithFormat:@"%@pickRoute: → %@",
+                        force ? @"强制 " : @"已调用 ", [self axs_routeDescription:target]]];
         if (picked) {
             [log addObject:[NSString stringWithFormat:@"切换前 picked=%@", [self axs_routeDescription:picked]]];
         }
@@ -276,11 +278,19 @@ static Class axs_cr_resolveCallCenterClass(NSString * _Nullable *outName) {
 }
 
 - (BOOL)pickSpeakerWithMessage:(NSString * _Nullable * _Nullable)message {
-    return [self axs_pickSpeaker:YES message:message];
+    return [self axs_pickSpeaker:YES force:NO message:message];
 }
 
 - (BOOL)pickReceiverWithMessage:(NSString * _Nullable * _Nullable)message {
-    return [self axs_pickSpeaker:NO message:message];
+    return [self axs_pickSpeaker:NO force:NO message:message];
+}
+
+- (BOOL)forcePickSpeakerWithMessage:(NSString * _Nullable * _Nullable)message {
+    return [self axs_pickSpeaker:YES force:YES message:message];
+}
+
+- (BOOL)forcePickReceiverWithMessage:(NSString * _Nullable * _Nullable)message {
+    return [self axs_pickSpeaker:NO force:YES message:message];
 }
 
 - (id)axs_pickedRoute {

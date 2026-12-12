@@ -30,7 +30,7 @@
     [self reloadSpecifiers];
 }
 
-#pragma mark - 动态标题（已选设备数 / 灵敏度当前值）
+#pragma mark - 动态标题（已选设备数）
 
 - (void)axs_btcs_refreshDynamicTitles {
     NSDictionary *prefs = axs_btcallspeaker_readPreferences();
@@ -43,11 +43,6 @@
             NSUInteger count = [policies isKindOfClass:[NSDictionary class]] ? policies.count : 0;
             NSString *base = @"选择蓝牙设备";
             [spec setName:count > 0 ? [NSString stringWithFormat:@"%@（已选 %lu 台）", base, (unsigned long)count] : base];
-        } else if ([key isEqualToString:@"shakeSensitivity"]) {
-            NSString *s = prefs[@"shakeSensitivity"];
-            if (![s isKindOfClass:[NSString class]] || s.length == 0) s = @"normal";
-            NSString *display = @{@"high": @"灵敏", @"normal": @"标准", @"low": @"迟钝"}[s] ?: @"标准";
-            [spec setName:[NSString stringWithFormat:@"摇一摇灵敏度：%@", display]];
         }
     }
 }
@@ -83,32 +78,6 @@
 - (void)axs_btcs_openDevices:(PSSpecifier *)spec {
     AxsBtCallSpeakerDeviceListController *vc = [[AxsBtCallSpeakerDeviceListController alloc] init];
     [self.navigationController pushViewController:vc animated:YES];
-}
-
-- (void)axs_btcs_chooseSensitivity:(PSSpecifier *)spec {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"摇一摇灵敏度"
-                                                                   message:@"数值越低越灵敏，越容易触发。"
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    if (sheet.popoverPresentationController) {
-        sheet.popoverPresentationController.sourceView = self.view;
-        sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds),
-                                                                   CGRectGetMidY(self.view.bounds), 1, 1);
-        sheet.popoverPresentationController.permittedArrowDirections = 0;
-    }
-    NSArray *choices = @[@[@"灵敏", @"high"], @[@"标准", @"normal"], @[@"迟钝", @"low"]];
-    for (NSArray *pair in choices) {
-        [sheet addAction:[UIAlertAction actionWithTitle:pair[0] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            NSError *error = nil;
-            if (axs_btcallspeaker_writePreference(@"shakeSensitivity", pair[1], &error)) {
-                [self axs_btcs_refreshDynamicTitles];
-                [self reloadSpecifiers];
-            } else {
-                [self axs_btcs_showError:error];
-            }
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)axs_btcs_openLog:(PSSpecifier *)spec {
