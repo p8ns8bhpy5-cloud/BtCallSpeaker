@@ -2,6 +2,7 @@
 #import "AxsBtCallSpeakerConfig.h"
 #import "AxsBtCallSpeakerPreferences.h"
 #import "AxsBtCallSpeakerBluetooth.h"
+#import "AxsBtCallSpeakerDeviceStore.h"
 
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -40,6 +41,7 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
 @property (nonatomic, strong) NSDate *lastOverrideAt;
 @property (nonatomic, strong) NSDate *lastShakeAt;
 @property (atomic, strong) NSDate *lastBluetoothSeenAt;
+@property (nonatomic, strong) NSDate *lastCacheRefreshAt;
 @end
 
 @implementation AxsBtCallSpeakerManager
@@ -126,6 +128,8 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     dispatch_async(self.workQueue, ^{
         [self axs_logRoute:@"启动时路由"];
         [self axs_logBluetoothDevices:@"启动时蓝牙"];
+        // 常驻进程读取系统蓝牙历史并写缓存，供设置面板在读不到系统组容器时兜底。
+        [self axs_refreshDeviceCache];
     });
     [self axs_log:@"监听已安装：TUCallCenter 通知 + CXCallObserver + AVAudioSession 路由 + CoreMotion。"];
 }
@@ -161,6 +165,22 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
         NSMutableDictionary *out = [NSMutableDictionary dictionary];
         [v enumerateKeysAndObjectsUsingBlock:^(id k, id obj, BOOL *stop) {
             if ([k isKindOfClass:[NSString class]] && [obj isKindOfClass:[NSString class]]) {
+                out[k] = obj;
+            }
+        }];
+        return out;
+    }
+    return @{};
+}
+
+/// 面板写入的 address -> 设备显示名（v1.1.1 起），用于 BluetoothManager 拿不到 MAC 时按名称匹配。
+- (NSDictionary<NSString *, NSString *> *)axs_deviceNames {
+    id v = [self axs_configValue:@"deviceNames" default:@{}];
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        [v enumerateKeysAndObjectsUsingBlock:^(id k, id obj, BOOL *stop) {
+            if ([k isKindOfClass:[NSString class]] && [obj isKindOfClass:[NSString class]] &&
+                [(NSString *)obj length] > 0) {
                 out[k] = obj;
             }
         }];
@@ -336,6 +356,14 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     [self axs_log:[NSString stringWithFormat:@"AVAudioSession 路由变化 reason=%lu", (unsigned long)reason]];
     dispatch_async(self.workQueue, ^{
         [self axs_logRoute:@"路由变化后"];
+        // 蓝牙连接/断开时刷新一次设备缓存（3 秒节流），让面板能读到最新连接状态。
+        if ([self axs_isBluetoothConnectedViaAudioSession]) {
+            NSDate *now = [NSDate date];
+            if (!self.lastCacheRefreshAt || [now timeIntervalSinceDate:self.lastCacheRefreshAt] > 3.0) {
+                self.lastCacheRefreshAt = now;
+                [self axs_refreshDeviceCache];
+            }
+        }
     });
     if (self.callActive && self.targetPolicy.length) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -408,6 +436,120 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     }
     [self axs_log:[NSString stringWithFormat:@"%@ BluetoothManager.connectedDevices=[%@]",
                   tag, desc.count ? [desc componentsJoinedByString:@", "] : @"空"]];
+
+    // 同时记录系统蓝牙历史 plist 与当前音频端口名，便于判断“列表为空/匹配失败”的真实原因。
+    NSArray<NSDictionary *> *stored = axs_btcs_storedBluetoothDevices();
+    NSMutableArray<NSString *> *storedDesc = [NSMutableArray array];
+    for (NSDictionary *d in stored) {
+        NSString *storedName = d[kAxsBtcsDeviceName];
+        if (![storedName isKindOfClass:[NSString class]] || storedName.length == 0) storedName = @"?";
+        [storedDesc addObject:[NSString stringWithFormat:@"%@<%@>",
+                                storedName, d[kAxsBtcsDeviceAddress]]];
+    }
+    [self axs_log:[NSString stringWithFormat:@"%@ 系统蓝牙历史 plist=[%@] 共%lu台；当前蓝牙端口名=[%@]",
+                  tag,
+                  storedDesc.count ? [storedDesc componentsJoinedByString:@", "] : @"空",
+                  (unsigned long)stored.count,
+                  [[self axs_currentBluetoothPortNames] componentsJoinedByString:@", "] ?: @"空"]];
+}
+
+/// 当前 AVAudioSession 中所有蓝牙端口（HFP/A2DP/LE）的 portName，去重。
+- (NSArray<NSString *> *)axs_currentBluetoothPortNames {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSMutableArray<AVAudioSessionPortDescription *> *ports = [NSMutableArray array];
+    [ports addObjectsFromArray:session.currentRoute.outputs];
+    [ports addObjectsFromArray:session.currentRoute.inputs];
+    NSArray *availOut = [self axs_availableOutputs];
+    if (availOut) [ports addObjectsFromArray:availOut];
+
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (AVAudioSessionPortDescription *p in ports) {
+        if (![p isKindOfClass:[AVAudioSessionPortDescription class]]) continue;
+        if (![self axs_isBluetoothPortType:p.portType]) continue;
+        if (p.portName.length && ![names containsObject:p.portName]) [names addObject:p.portName];
+    }
+    return names;
+}
+
+/// 名称匹配：把“已配置设备名 + 系统 plist 中的显示名/出厂名”与当前蓝牙端口名比对。
+- (NSString *)axs_policyByDeviceNameWithPolicies:(NSDictionary<NSString *, NSString *> *)policies
+                                           names:(NSDictionary<NSString *, NSString *> *)names
+                                     matchedName:(NSString * _Nullable * _Nullable)matchedName {
+    NSArray<NSString *> *portNames = [self axs_currentBluetoothPortNames];
+    if (portNames.count == 0 || policies.count == 0) return nil;
+
+    // 实时读取系统蓝牙历史，补充每个 address 的显示名与出厂名（面板未存 defaultName 时也能匹配）。
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *candidatesByAddr = [NSMutableDictionary dictionary];
+    for (NSDictionary *d in axs_btcs_storedBluetoothDevices()) {
+        NSString *addr = d[kAxsBtcsDeviceAddress];
+        if (![addr isKindOfClass:[NSString class]] || addr.length == 0) continue;
+        NSMutableArray<NSString *> *cands = candidatesByAddr[addr] ?: [NSMutableArray array];
+        NSString *n = d[kAxsBtcsDeviceName];
+        NSString *dn = d[kAxsBtcsDeviceDefaultName];
+        if ([n isKindOfClass:[NSString class]] && n.length) [cands addObject:n];
+        if ([dn isKindOfClass:[NSString class]] && dn.length) [cands addObject:dn];
+        candidatesByAddr[addr] = cands;
+    }
+
+    for (NSString *address in policies) {
+        if (![address isKindOfClass:[NSString class]] || address.length == 0) continue;
+        NSString *policy = policies[address];
+        if (![policy isKindOfClass:[NSString class]] || policy.length == 0) continue;
+
+        NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+        NSString *configured = names[address];
+        if ([configured isKindOfClass:[NSString class]] && configured.length) [candidates addObject:configured];
+        [candidates addObjectsFromArray:candidatesByAddr[address] ?: @[]];
+        if (candidates.count == 0) continue;
+
+        for (NSString *portName in portNames) {
+            for (NSString *candidate in candidates) {
+                if (axs_btcs_deviceNameMatches(candidate, portName)) {
+                    if (matchedName) *matchedName = portName;
+                    return policy;
+                }
+            }
+        }
+    }
+    return nil;
+}
+
+/// 合并 BluetoothManager 与系统 plist 的设备，写入面板可读的缓存文件（/var/mobile/Library）。
+/// 面板进程若读不到系统组容器，可直接读这份由常驻 SpringBoard 写入的缓存。
+- (void)axs_refreshDeviceCache {
+    @try {
+        NSMutableArray<NSDictionary *> *devices = [NSMutableArray array];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+
+        void (^addBTDevice)(AxsBtCallSpeakerBluetoothDevice *) = ^(AxsBtCallSpeakerBluetoothDevice *d) {
+            if (!d.address.length || [seen containsObject:d.address]) return;
+            [seen addObject:d.address];
+            NSMutableDictionary *item = [NSMutableDictionary dictionary];
+            item[kAxsBtcsDeviceAddress] = d.address;
+            item[kAxsBtcsDeviceName] = d.name ?: @"";
+            item[kAxsBtcsDevicePaired] = @(d.paired);
+            item[kAxsBtcsDeviceConnected] = @(d.connected);
+            item[kAxsBtcsDeviceSource] = @"BluetoothManager";
+            [devices addObject:item];
+        };
+        for (AxsBtCallSpeakerBluetoothDevice *d in [AxsBtCallSpeakerBluetooth axs_pairedDevices]) addBTDevice(d);
+        for (AxsBtCallSpeakerBluetoothDevice *d in [AxsBtCallSpeakerBluetooth axs_connectedDevices]) addBTDevice(d);
+
+        for (NSDictionary *d in axs_btcs_storedBluetoothDevices()) {
+            NSString *addr = d[kAxsBtcsDeviceAddress];
+            if (![addr isKindOfClass:[NSString class]] || addr.length == 0 || [seen containsObject:addr]) continue;
+            [seen addObject:addr];
+            [devices addObject:d];
+        }
+
+        NSError *error = nil;
+        BOOL ok = axs_btcs_writeDeviceCache(devices, &error);
+        [self axs_log:[NSString stringWithFormat:@"设备缓存已刷新：%lu 台，写入=%d%@",
+                       (unsigned long)devices.count, ok,
+                       ok ? @"" : [NSString stringWithFormat:@" err=%@", error.localizedDescription ?: @""]]];
+    } @catch (NSException *e) {
+        [self axs_log:[NSString stringWithFormat:@"刷新设备缓存异常: %@", e]];
+    }
 }
 
 #pragma mark - 策略匹配（选中的蓝牙设备 -> speaker/earpiece）
@@ -425,12 +567,25 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     NSString *policy = [AxsBtCallSpeakerBluetooth axs_policyForConnectedDevicesWithPolicies:policies
                                                                               matchedDevice:&matchedName];
     if (policy.length) {
-        [self axs_log:[NSString stringWithFormat:@"精确命中已选蓝牙设备：%@ -> %@",
+        [self axs_log:[NSString stringWithFormat:@"MAC 精确命中已选蓝牙设备：%@ -> %@",
                       matchedName ?: @"?", policy]];
         return policy;
     }
 
-    // 2) 降级：私有蓝牙栈不可用/拿不到地址，但音频会话显示有蓝牙。
+    // 2) 名称匹配：BluetoothManager 在普通进程可能返回空（拿不到 MAC），
+    //    但 AVAudioSession 能可靠给出当前蓝牙端口名（如 HUAWEI FreeBuds Pro 2）。
+    //    用面板保存的 deviceNames，以及实时读取的系统蓝牙 plist 中的 Name/DefaultName 一起比对。
+    NSString *nameMatched = nil;
+    NSString *namePolicy = [self axs_policyByDeviceNameWithPolicies:policies
+                                                             names:[self axs_deviceNames]
+                                                      matchedName:&nameMatched];
+    if (namePolicy.length) {
+        [self axs_log:[NSString stringWithFormat:@"设备名命中已选蓝牙设备：%@ -> %@",
+                      nameMatched ?: @"?", namePolicy]];
+        return namePolicy;
+    }
+
+    // 3) 降级：私有蓝牙栈与名称都无法匹配，但音频会话显示有蓝牙。
     //    仅当用户只配置了一台设备时才采用其策略（此时连的蓝牙大概率就是它）；
     //    配置了多台时无法区分具体是哪一台，保守不干预，避免把本该听筒的切到免提（反之亦然）。
     if ([self axs_isBluetoothConnectedViaAudioSession]) {

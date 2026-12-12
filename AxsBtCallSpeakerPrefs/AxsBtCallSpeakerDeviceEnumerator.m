@@ -1,10 +1,55 @@
 #import "AxsBtCallSpeakerDeviceEnumerator.h"
 #import "AxsBtCallSpeakerAddress.h"
+#import "AxsBtCallSpeakerDeviceStore.h"
 #import <dlfcn.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 
 @implementation AxsBtCallSpeakerDeviceInfo
 @end
+
+#pragma mark - 面板侧轻量诊断日志（不依赖 tweak 的 Manager/Config，避免链接 Sources/*.m）
+
+static NSString *axs_btcs_prefsLogPath(void) {
+    NSString *home = NSHomeDirectory();
+    NSArray<NSString *> *candidates = @[
+        @"/var/mobile/Library/BtCallSpeaker.prefs.log",
+        @"/var/mobile/Media/BtCallSpeaker.prefs.log",
+        @"/var/mobile/BtCallSpeaker.prefs.log",
+        [home stringByAppendingPathComponent:@"Documents/BtCallSpeaker.prefs.log"],
+        [home stringByAppendingPathComponent:@"tmp/BtCallSpeaker.prefs.log"],
+    ];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in candidates) {
+        @try {
+            NSString *dir = [path stringByDeletingLastPathComponent];
+            [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            if (![fm fileExistsAtPath:path]) {
+                if (![[NSData data] writeToFile:path options:NSDataWritingAtomic error:nil]) continue;
+            }
+            NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
+            if (h) { [h closeFile]; return path; }
+        } @catch (__unused NSException *e) {}
+    }
+    return nil;
+}
+
+static void axs_btcs_prefsLog(NSString *message) {
+    if (message.length == 0) return;
+    NSString *path = axs_btcs_prefsLogPath();
+    if (path.length == 0) return;
+    NSString *line = [NSString stringWithFormat:@"[%@][Preferences] %@\n",
+                      [NSDateFormatter localizedStringFromDate:[NSDate date]
+                                                     dateStyle:NSDateFormatterNoStyle
+                                                     timeStyle:NSDateFormatterMediumStyle],
+                      message];
+    @try {
+        NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
+        [h seekToEndOfFile];
+        [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [h closeFile];
+    } @catch (__unused NSException *e) {}
+}
 
 @implementation AxsBtCallSpeakerDeviceEnumerator
 
@@ -47,62 +92,185 @@
     return mgr;
 }
 
-+ (NSArray<AxsBtCallSpeakerDeviceInfo *> *)axs_devicesFromSelector:(SEL)sel {
+#pragma mark - BluetoothManager 来源（公开 selector + 内部缓存 ivar 双保险）
+
+/// 把一个 BluetoothDevice 风格对象（或字典）转成统一设备字典。
++ (NSDictionary *)axs_dictFromBluetoothObject:(id)device fallbackAddress:(NSString *)fallback {
+    if (!device) return nil;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+
+    NSString *address = nil;
+    NSString *name = nil;
+    BOOL connected = NO, paired = NO, audio = NO;
+
+    if ([device isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)device;
+        address = axs_btcs_firstString(dict, @[@"Address", @"address", @"MACAddress", @"Identifier"]);
+        name = axs_btcs_firstString(dict, @[@"Name", @"DeviceName", @"DisplayName", @"name"]);
+        connected = axs_btcs_firstBool(dict, @[@"Connected", @"connected"]);
+        paired = axs_btcs_firstBool(dict, @[@"Paired", @"paired"]);
+    } else {
+        @try {
+            if ([device respondsToSelector:@selector(address)]) {
+                address = ((NSString * (*)(id, SEL))objc_msgSend)(device, @selector(address)) ?: @"";
+            }
+            if ([device respondsToSelector:@selector(name)]) {
+                name = ((NSString * (*)(id, SEL))objc_msgSend)(device, @selector(name)) ?: @"";
+            }
+            if ([device respondsToSelector:@selector(connected)]) {
+                connected = ((BOOL (*)(id, SEL))objc_msgSend)(device, @selector(connected));
+            }
+            if ([device respondsToSelector:@selector(paired)]) {
+                paired = ((BOOL (*)(id, SEL))objc_msgSend)(device, @selector(paired));
+            }
+            if ([device respondsToSelector:@selector(isAppleAudioDevice)]) {
+                audio = ((BOOL (*)(id, SEL))objc_msgSend)(device, @selector(isAppleAudioDevice));
+            }
+        } @catch (__unused NSException *e) {}
+    }
+
+    if (!axs_btcs_isLikelyAddress(address) && axs_btcs_isLikelyAddress(fallback)) {
+        address = fallback;
+    }
+    NSString *norm = axs_btcallspeaker_normalizeAddress(address);
+    if (norm.length == 0) return nil;
+
+    d[kAxsBtcsDeviceAddress] = norm;
+    if (name.length) d[kAxsBtcsDeviceName] = name;
+    d[kAxsBtcsDeviceConnected] = @(connected);
+    d[kAxsBtcsDevicePaired] = @(paired);
+    if (audio) d[@"audioDevice"] = @YES;
+    d[kAxsBtcsDeviceSource] = @"BluetoothManager";
+    return d;
+}
+
++ (NSArray<NSDictionary *> *)axs_devicesFromSelector:(SEL)sel {
     id mgr = [self axs_sharedManager];
     if (!mgr || ![mgr respondsToSelector:sel]) return @[];
     NSMutableArray *out = [NSMutableArray array];
     @try {
         NSArray *raw = ((NSArray * (*)(id, SEL))objc_msgSend)(mgr, sel);
         if (![raw isKindOfClass:[NSArray class]]) return @[];
-        for (id d in raw) {
-            @try {
-                AxsBtCallSpeakerDeviceInfo *info = [[AxsBtCallSpeakerDeviceInfo alloc] init];
-                if ([d respondsToSelector:@selector(address)]) {
-                    NSString *rawAddress = ((NSString * (*)(id, SEL))objc_msgSend)(d, @selector(address)) ?: @"";
-                    // 与 tweak 侧使用同一规范化函数，保证写入的 key 能被通话进程命中。
-                    info.address = axs_btcallspeaker_normalizeAddress(rawAddress);
-                }
-                if ([d respondsToSelector:@selector(name)])
-                    info.name = ((NSString * (*)(id, SEL))objc_msgSend)(d, @selector(name)) ?: @"";
-                if ([d respondsToSelector:@selector(connected)])
-                    info.connected = ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(connected));
-                if ([d respondsToSelector:@selector(paired)])
-                    info.paired = ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(paired));
-                if ([d respondsToSelector:@selector(isAppleAudioDevice)])
-                    info.audioDevice = ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(isAppleAudioDevice));
-                if (info.address.length) [out addObject:info];
-            } @catch (__unused NSException *e) {}
+        for (id device in raw) {
+            NSDictionary *d = [self axs_dictFromBluetoothObject:device fallbackAddress:nil];
+            if (d) [out addObject:d];
         }
     } @catch (__unused NSException *e) {}
     return out;
 }
 
+/// 直接读取 BluetoothManager 内部缓存字典 _btDeviceDict / _btAddrDict。
+/// 某些进程公开 selector 返回空，但内部 ivar 仍保留配对缓存。
++ (NSArray<NSDictionary *> *)axs_devicesFromInternalIvars {
+    id mgr = [self axs_sharedManager];
+    Class cls = [self axs_managerClass];
+    if (!mgr || !cls) return @[];
+    NSMutableArray *out = [NSMutableArray array];
+    NSArray<NSString *> *ivarNames = @[@"_btDeviceDict", @"_btAddrDict"];
+    for (NSString *ivarName in ivarNames) {
+        @try {
+            Ivar ivar = class_getInstanceVariable(cls, [ivarName UTF8String]);
+            if (!ivar) continue;
+            id dict = object_getIvar(mgr, ivar);
+            if (![dict isKindOfClass:[NSDictionary class]]) continue;
+            for (id key in ((NSDictionary *)dict).allKeys) {
+                id value = ((NSDictionary *)dict)[key];
+                NSString *fallback = [key isKindOfClass:[NSString class]] ? key : nil;
+                if ([value isKindOfClass:[NSArray class]]) {
+                    for (id item in (NSArray *)value) {
+                        NSDictionary *d = [self axs_dictFromBluetoothObject:item fallbackAddress:fallback];
+                        if (d) [out addObject:d];
+                    }
+                } else {
+                    NSDictionary *d = [self axs_dictFromBluetoothObject:value fallbackAddress:fallback];
+                    if (d) [out addObject:d];
+                }
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    return out;
+}
+
++ (NSArray<NSDictionary *> *)axs_bluetoothManagerDevicesWithDiagnostic:(NSMutableArray<NSString *> *)diag {
+    NSMutableArray *all = [NSMutableArray array];
+    BOOL available = [self axs_isAvailable];
+    [diag addObject:[NSString stringWithFormat:@"BluetoothManager 可用=%d", available]];
+    if (!available) return all;
+
+    NSArray *paired = [self axs_devicesFromSelector:@selector(pairedDevices)];
+    NSArray *connected = [self axs_devicesFromSelector:@selector(connectedDevices)];
+    NSArray *ivars = [self axs_devicesFromInternalIvars];
+    [diag addObject:[NSString stringWithFormat:@"BluetoothManager paired=%lu connected=%lu ivar缓存=%lu",
+                     (unsigned long)paired.count, (unsigned long)connected.count, (unsigned long)ivars.count]];
+    [all addObjectsFromArray:paired];
+    [all addObjectsFromArray:connected];
+    [all addObjectsFromArray:ivars];
+    return all;
+}
+
+#pragma mark - 统一枚举（三来源合并）
+
 + (NSArray<AxsBtCallSpeakerDeviceInfo *> *)axs_enumerateDevices {
-    NSMutableDictionary<NSString *, AxsBtCallSpeakerDeviceInfo *> *merged = [NSMutableDictionary dictionary];
+    NSMutableArray<NSArray<NSDictionary *> *> *sources = [NSMutableArray array];
+    NSMutableArray<NSString *> *diag = [NSMutableArray array];
 
-    for (AxsBtCallSpeakerDeviceInfo *d in [self axs_devicesFromSelector:@selector(pairedDevices)]) {
-        merged[d.address] = d;
+    // 来源 1：BluetoothManager（公开 selector + 内部 ivar）。
+    [sources addObject:[self axs_bluetoothManagerDevicesWithDiagnostic:diag]];
+
+    // 来源 2：系统蓝牙历史 plist（逐路径记录可读性与解析数量，便于真机诊断）。
+    NSMutableArray<NSDictionary *> *plistDevices = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in axs_btcs_allBluetoothPlistPaths()) {
+        BOOL exists = [fm fileExistsAtPath:path];
+        NSArray<NSDictionary *> *devs = exists ? axs_btcs_devicesFromBluetoothPlist(path) : @[];
+        [diag addObject:[NSString stringWithFormat:@"plist %@ exists=%d 设备=%lu",
+                         path, exists, (unsigned long)devs.count]];
+        [plistDevices addObjectsFromArray:devs];
     }
-    for (AxsBtCallSpeakerDeviceInfo *d in [self axs_devicesFromSelector:@selector(connectedDevices)]) {
-        // 已连接信息更新/覆盖配对信息。
-        AxsBtCallSpeakerDeviceInfo *old = merged[d.address];
-        if (old) {
-            d.paired = YES;
-            if (d.name.length == 0) d.name = old.name;
-            merged[d.address] = d;
-        } else {
-            merged[d.address] = d;
-        }
+    [sources addObject:plistDevices];
+
+    // 来源 3：tweak 侧写入的缓存（SpringBoard 常驻读取后中转）。
+    NSString *cachePath = axs_btcs_deviceCachePath();
+    BOOL cacheExists = [fm fileExistsAtPath:cachePath];
+    NSArray<NSDictionary *> *cache = axs_btcs_readDeviceCache();
+    [diag addObject:[NSString stringWithFormat:@"tweak缓存 %@ exists=%d 设备=%lu",
+                     cachePath, cacheExists, (unsigned long)cache.count]];
+    [sources addObject:cache];
+
+    NSArray<NSDictionary *> *merged = axs_btcs_mergeDeviceSources(sources);
+
+    NSMutableArray<AxsBtCallSpeakerDeviceInfo *> *result = [NSMutableArray array];
+    for (NSDictionary *d in merged) {
+        AxsBtCallSpeakerDeviceInfo *info = [[AxsBtCallSpeakerDeviceInfo alloc] init];
+        info.address = d[kAxsBtcsDeviceAddress] ?: @"";
+        info.name = d[kAxsBtcsDeviceName] ?: @"";
+        info.defaultName = d[kAxsBtcsDeviceDefaultName] ?: @"";
+        info.connected = [d[kAxsBtcsDeviceConnected] boolValue];
+        info.paired = [d[kAxsBtcsDevicePaired] boolValue];
+        info.audioDevice = [d[@"audioDevice"] boolValue];
+        info.source = d[kAxsBtcsDeviceSource] ?: @"";
+        if (info.address.length) [result addObject:info];
     }
 
-    NSMutableArray *list = [merged.allValues mutableCopy];
-    [list sortUsingComparator:^NSComparisonResult(AxsBtCallSpeakerDeviceInfo *a, AxsBtCallSpeakerDeviceInfo *b) {
-        if (a.connected != b.connected) return a.connected ? NSOrderedAscending : NSOrderedDescending;
-        NSString *an = a.name.length ? a.name : @"";
-        NSString *bn = b.name.length ? b.name : @"";
-        return [an localizedCaseInsensitiveCompare:bn];
-    }];
-    return list;
+    NSMutableArray<NSString *> *summary = [NSMutableArray array];
+    for (AxsBtCallSpeakerDeviceInfo *info in result) {
+        [summary addObject:[NSString stringWithFormat:@"%@(%@/%@%@)",
+                            info.name.length ? info.name : @"?",
+                            axs_btcallspeaker_formatAddress(info.address),
+                            info.connected ? @"已连" : @"未连",
+                            info.source.length ? [NSString stringWithFormat:@"/%@", info.source] : @""]];
+    }
+    [diag addObject:[NSString stringWithFormat:@"最终合并 %lu 台：%@",
+                     (unsigned long)result.count,
+                     summary.count ? [summary componentsJoinedByString:@"; "] : @"空"]];
+    axs_btcs_prefsLog([diag componentsJoinedByString:@"\n"]);
+
+    return result;
+}
+
++ (void)axs_writeDiagnosticLog {
+    // 枚举过程本身已写诊断；这里再触发一次，供“查看日志”入口手动刷新。
+    [self axs_enumerateDevices];
 }
 
 @end

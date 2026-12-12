@@ -8,19 +8,27 @@ NS_ASSUME_NONNULL_BEGIN
 @interface AxsBtCallSpeakerDeviceInfo : NSObject
 @property (nonatomic, copy) NSString *address;
 @property (nonatomic, copy) NSString *name;
+@property (nonatomic, copy) NSString *defaultName;
 @property (nonatomic, assign) BOOL connected;
 @property (nonatomic, assign) BOOL paired;
 @property (nonatomic, assign) BOOL audioDevice;
+@property (nonatomic, copy) NSString *source;
 @end
 
-/// 在设置进程中运行时枚举已配对/已连接蓝牙设备（动态调用私有 BluetoothManager）。
+/// 在设置进程中枚举已配对/已连接蓝牙设备。
+/// 多来源合并：①私有 BluetoothManager（paired/connected + 内部缓存字典）；
+/// ②系统蓝牙历史 plist（com.apple.MobileBluetooth.devices.plist，主力）；
+/// ③tweak 侧写入的 /var/mobile/Library/BtCallSpeaker.devices.plist 缓存（兜底）。
 @interface AxsBtCallSpeakerDeviceEnumerator : NSObject
 
-/// 合并 pairedDevices 与 connectedDevices，按地址去重，已连接优先，按名称排序。
+/// 合并所有来源，按地址去重，已连接优先，按名称排序。
 + (NSArray<AxsBtCallSpeakerDeviceInfo *> *)axs_enumerateDevices;
 
 /// BluetoothManager 私有类是否可用。
 + (BOOL)axs_isAvailable;
+
+/// 把最近一次枚举的诊断信息写入面板日志（供“查看运行日志”回传）。
++ (void)axs_writeDiagnosticLog;
 
 @end
 

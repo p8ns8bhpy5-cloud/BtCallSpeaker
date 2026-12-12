@@ -9,6 +9,7 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
 @interface AxsBtCallSpeakerDeviceListController ()
 @property (nonatomic, strong) NSArray<AxsBtCallSpeakerDeviceInfo *> *devices;
 @property (nonatomic, strong) NSDictionary<NSString *, NSString *> *policies;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *names;
 @end
 
 @implementation AxsBtCallSpeakerDeviceListController
@@ -26,12 +27,12 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
                                                                              action:@selector(axs_refresh)];
     self.navigationItem.rightBarButtonItem = refresh;
 
-    UILabel *header = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 56)];
+    UILabel *header = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 72)];
     header.numberOfLines = 0;
     header.textAlignment = NSTextAlignmentCenter;
     header.font = [UIFont systemFontOfSize:13];
     header.textColor = [UIColor secondaryLabelColor];
-    header.text = @"勾选设备并选择来电方式。\n当该蓝牙设备连接时，来电接通会按所选方式切换音频。";
+    header.text = @"勾选设备并选择来电方式。\n列表读取系统“设置 → 蓝牙”的历史配对设备；当该设备连接时，来电接通会按所选方式切换音频。";
     self.tableView.tableHeaderView = header;
 
     [self axs_reload];
@@ -48,9 +49,32 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
 }
 
 - (void)axs_reload {
-    self.policies = axs_btcallspeaker_readPreferences()[@"devicePolicies"];
-    if (![self.policies isKindOfClass:[NSDictionary class]]) self.policies = @{};
+    NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+    self.policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : @{};
+    NSDictionary *storedNames = [prefs[@"deviceNames"] isKindOfClass:[NSDictionary class]] ? prefs[@"deviceNames"] : @{};
+    self.names = [storedNames mutableCopy] ?: [NSMutableDictionary dictionary];
+
     self.devices = [AxsBtCallSpeakerDeviceEnumerator axs_enumerateDevices];
+
+    // 兼容 v1.1.0 旧配置：已选设备但缺少 deviceNames 时，用本次枚举到的名称静默补全并落盘，
+    // 这样通话进程即使拿不到 BluetoothManager 的 MAC，也能用设备名匹配 AVAudioSession 端口。
+    BOOL changed = NO;
+    for (NSString *address in self.policies) {
+        if (![address isKindOfClass:[NSString class]] || address.length == 0) continue;
+        NSString *existing = self.names[address];
+        if ([existing isKindOfClass:[NSString class]] && existing.length) continue;
+        for (AxsBtCallSpeakerDeviceInfo *d in self.devices) {
+            if ([d.address isEqualToString:address] && d.name.length) {
+                self.names[address] = d.name;
+                changed = YES;
+                break;
+            }
+        }
+    }
+    if (changed) {
+        NSError *error = nil;
+        axs_btcallspeaker_writePreference(@"deviceNames", [self.names copy], &error);
+    }
 }
 
 #pragma mark - Table
@@ -72,9 +96,9 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     cell.accessoryType = UITableViewCellAccessoryNone;
 
     if (self.devices.count == 0) {
-        cell.textLabel.text = @"未发现已配对蓝牙设备";
+        cell.textLabel.text = @"未读取到蓝牙设备";
         cell.textLabel.textColor = [UIColor secondaryLabelColor];
-        cell.detailTextLabel.text = @"请先在系统“设置 → 蓝牙”中配对设备，再点右上角刷新。";
+        cell.detailTextLabel.text = @"请先在系统“设置 → 蓝牙”中配对/连接设备，再点右上角刷新；仍为空请在“查看运行日志”里把 Preferences 诊断发回。";
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
@@ -145,20 +169,42 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
 
 - (void)axs_setPolicy:(NSString *)policy forAddress:(NSString *)address {
     NSMutableDictionary *policies = [self.policies mutableCopy] ?: [NSMutableDictionary dictionary];
-    if (policy.length) policies[address] = policy;
-    else [policies removeObjectForKey:address];
+    NSMutableDictionary *names = [self.names mutableCopy] ?: [NSMutableDictionary dictionary];
+
+    AxsBtCallSpeakerDeviceInfo *device = nil;
+    for (AxsBtCallSpeakerDeviceInfo *d in self.devices) {
+        if ([d.address isEqualToString:address]) { device = d; break; }
+    }
+
+    if (policy.length) {
+        policies[address] = policy;
+        // 同步保存设备名，供通话进程在拿不到 MAC 时用 AVAudioSession 端口名匹配。
+        if (device.name.length) names[address] = device.name;
+    } else {
+        [policies removeObjectForKey:address];
+        [names removeObjectForKey:address];
+    }
 
     NSError *error = nil;
     if (!axs_btcallspeaker_writePreference(@"devicePolicies", policies, &error)) {
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"设置未保存"
-                                                                       message:error.localizedDescription ?: @"请检查配置文件写入权限。"
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
+        [self axs_showSaveError:error];
+        return;
+    }
+    if (!axs_btcallspeaker_writePreference(@"deviceNames", names, &error)) {
+        [self axs_showSaveError:error];
         return;
     }
     self.policies = policies;
+    self.names = names;
     [self.tableView reloadData];
+}
+
+- (void)axs_showSaveError:(NSError *)error {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"设置未保存"
+                                                                   message:error.localizedDescription ?: @"请检查配置文件写入权限。"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 @end
