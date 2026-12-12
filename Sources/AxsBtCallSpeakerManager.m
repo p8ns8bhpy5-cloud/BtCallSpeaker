@@ -22,6 +22,9 @@ static NSString *const kAxsTUCallCenterResetNotification = @"TUCallCenterResetCa
 
 static NSString *const kAxsLogFileName = @"BtCallSpeaker.log";
 
+// 插件版本（与 control / Info.plist / build.yml 保持一致），启动日志打印以便真机核对实际运行版本。
+static NSString *const kAxsVersion = @"1.2.2";
+
 // 面板打开“选择蓝牙设备”页时 post，让常驻 SpringBoard 立即刷新实时连接缓存。
 static NSString *const kAxsRefreshDevicesNotification = @"com.axs.btcallspeaker.refresh-devices";
 
@@ -62,6 +65,8 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
 @property (atomic, strong) NSDate *lastBluetoothSeenAt;
 @property (nonatomic, strong) NSDate *lastCacheRefreshAt;
 @property (nonatomic, strong) AxsBtCallSpeakerCallRoute *callRoute;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableDictionary *> *connectionState; // addr -> 连接状态/时间/来源
+@property (nonatomic, assign) BOOL cacheRefreshPending;
 @end
 
 @implementation AxsBtCallSpeakerManager
@@ -116,7 +121,7 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
 - (void)axs_bootstrap {
     // 1) ctor 阶段只做安全的文件日志与进程信息记录，确保能判断 dylib 是否注入。
     [self axs_openLog];
-    [self axs_log:@"================ 蓝牙通话免提 启动 ================"];
+    [self axs_log:[NSString stringWithFormat:@"================ 蓝牙通话免提 v%@ 启动 ================", kAxsVersion]];
     [self axs_log:[NSString stringWithFormat:@"日志文件路径=%@", self.logPath ?: @"<所有候选路径均不可写>"]];
     [self axs_log:[NSString stringWithFormat:@"进程=%@ PID=%d 注入镜像=%s",
                   [NSProcessInfo processInfo].processName ?: @"?",
@@ -162,6 +167,8 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
         @try {
             [self axs_logRoute:@"启动时路由"];
             [self axs_logBluetoothDevices:@"启动时蓝牙"];
+            // 启动 BluetoothManager 连接/断开事件监听（轻量 NSNotification，不碰 TU、不做全类遍历）。
+            [self axs_startBluetoothMonitor];
             // 关键：启动阶段绝不触碰 TUCallCenter/TelephonyUtilities。
             // 其类解析（NSClassFromString/dlopen）在 SpringBoard 启动早期后台线程执行，
             // 曾导致崩溃进入安全模式；TU 通话路由通道延迟到“电话接通后”惰性使用。
@@ -573,77 +580,268 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
 
 /// 合并 BluetoothManager 与系统 plist 的设备，写入面板可读的缓存文件（/var/mobile/Library）。
 /// 面板进程若读不到系统组容器，可直接读这份由常驻 SpringBoard 写入的缓存。
+#pragma mark - 蓝牙连接事件监控与粘性状态
+
+/// 启动 BluetoothManager 连接/断开事件监听。
+/// 关键：即使普通进程里 connectedDevices 主动查询返回空，系统在设备连接/断开时仍会在本进程
+/// post NSNotification，事件回调是不依赖音频流的实时链路状态来源。
+- (void)axs_startBluetoothMonitor {
+    @try {
+        __weak typeof(self) weakSelf = self;
+        [AxsBtCallSpeakerBluetooth axs_startConnectionMonitorWithHandler:
+         ^(AxsBtCallSpeakerBTEventKind kind, NSString *address, NSString *name, BOOL connected, NSString *raw) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            // 回调在主队列；统一切到串行 workQueue，保证 connectionState 无并发访问。
+            dispatch_async(strongSelf.workQueue, ^{
+                [strongSelf axs_handleBluetoothEventKind:kind address:address name:name connected:connected raw:raw];
+            });
+        }];
+        [self axs_log:@"蓝牙连接事件监听已启动（BluetoothManager 连接/断开通知）。"];
+    } @catch (NSException *e) {
+        [self axs_log:[NSString stringWithFormat:@"蓝牙事件监听启动异常(已捕获): %@", e]];
+    }
+}
+
+/// 首次使用时从缓存文件加载持久化的连接状态（跨 SpringBoard 重启保留粘性时间）。
+- (void)axs_ensureConnectionStateLoaded {
+    if (self.connectionState) return;
+    self.connectionState = [NSMutableDictionary dictionary];
+    @try {
+        NSDictionary *root = [NSDictionary dictionaryWithContentsOfFile:axs_btcs_deviceCachePath()];
+        NSDictionary *map = root[@"connectedMap"];
+        if ([map isKindOfClass:[NSDictionary class]]) {
+            for (NSString *key in map) {
+                id value = map[key];
+                if ([key isKindOfClass:[NSString class]] && [value isKindOfClass:[NSDictionary class]]) {
+                    self.connectionState[key] = [value mutableCopy];
+                }
+            }
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+- (void)axs_handleBluetoothEventKind:(AxsBtCallSpeakerBTEventKind)kind
+                              address:(NSString *)address
+                                 name:(NSString *)name
+                            connected:(BOOL)connected
+                                  raw:(NSString *)raw {
+    @try {
+        [self axs_ensureConnectionStateLoaded];
+        if (address.length) {
+            NSMutableDictionary *st = self.connectionState[address];
+            if (!st) {
+                st = [NSMutableDictionary dictionary];
+                self.connectionState[address] = st;
+            }
+            if (name.length) st[@"name"] = name;
+            NSDate *now = [NSDate date];
+            if (connected) {
+                st[@"connected"] = @YES;
+                st[@"lastPositiveAt"] = now;
+                st[@"source"] = @"BM连接事件";
+            } else {
+                st[@"connected"] = @NO;
+                st[@"lastNegativeAt"] = now;
+                st[@"source"] = @"BM断开事件";
+            }
+        }
+        [self axs_log:[NSString stringWithFormat:@"蓝牙事件 kind=%ld addr=%@ name=%@ connected=%d %@",
+                      (long)kind, address ?: @"?", name ?: @"?", connected, raw ?: @""]];
+        [self axs_scheduleCacheRefreshSoon];
+    } @catch (NSException *e) {
+        [self axs_log:[NSString stringWithFormat:@"蓝牙事件处理异常(已捕获): %@", e]];
+    }
+}
+
+/// 事件后合并刷新（0.6s 内的连续事件只刷新一次）。
+- (void)axs_scheduleCacheRefreshSoon {
+    if (self.cacheRefreshPending) return;
+    self.cacheRefreshPending = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), self.workQueue, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.cacheRefreshPending = NO;
+        [strongSelf axs_refreshDeviceCache];
+    });
+}
+
 - (void)axs_refreshDeviceCache {
     @try {
+        [self axs_ensureConnectionStateLoaded];
+
         NSMutableArray<NSDictionary *> *devices = [NSMutableArray array];
         NSMutableSet<NSString *> *seen = [NSMutableSet set];
 
-        void (^addBTDevice)(AxsBtCallSpeakerBluetoothDevice *) = ^(AxsBtCallSpeakerBluetoothDevice *d) {
-            if (!d.address.length || [seen containsObject:d.address]) return;
-            [seen addObject:d.address];
+        void (^addDevice)(NSString *, NSString *, NSString *, BOOL, NSString *) =
+        ^(NSString *addr, NSString *name, NSString *defaultName, BOOL paired, NSString *source) {
+            if (!addr.length || [seen containsObject:addr]) return;
+            [seen addObject:addr];
             NSMutableDictionary *item = [NSMutableDictionary dictionary];
-            item[kAxsBtcsDeviceAddress] = d.address;
-            item[kAxsBtcsDeviceName] = d.name ?: @"";
-            item[kAxsBtcsDevicePaired] = @(d.paired);
-            item[kAxsBtcsDeviceConnected] = @(d.connected);
-            item[kAxsBtcsDeviceSource] = @"BluetoothManager";
+            item[kAxsBtcsDeviceAddress] = addr;
+            item[kAxsBtcsDeviceName] = name ?: @"";
+            if (defaultName.length) item[kAxsBtcsDeviceDefaultName] = defaultName;
+            item[kAxsBtcsDevicePaired] = @(paired);
+            item[kAxsBtcsDeviceConnected] = @NO; // 稍后统一融合
+            item[kAxsBtcsDeviceSource] = source;
             [devices addObject:item];
         };
-        for (AxsBtCallSpeakerBluetoothDevice *d in [AxsBtCallSpeakerBluetooth axs_pairedDevices]) addBTDevice(d);
-        for (AxsBtCallSpeakerBluetoothDevice *d in [AxsBtCallSpeakerBluetooth axs_connectedDevices]) addBTDevice(d);
 
+        // 1) BluetoothManager：已配对 / 已连接 / 连接中。
+        for (AxsBtCallSpeakerBluetoothDevice *d in [AxsBtCallSpeakerBluetooth axs_pairedDevices])
+            addDevice(d.address, d.name, nil, d.paired, @"BluetoothManager");
+        for (AxsBtCallSpeakerBluetoothDevice *d in [AxsBtCallSpeakerBluetooth axs_connectedDevices])
+            addDevice(d.address, d.name, nil, d.paired, @"BluetoothManager");
+        for (AxsBtCallSpeakerBluetoothDevice *d in [AxsBtCallSpeakerBluetooth axs_connectingDevices])
+            addDevice(d.address, d.name, nil, d.paired, @"BluetoothManager");
+
+        // 2) 系统蓝牙历史 plist（13 台配对设备的可靠来源）。
         for (NSDictionary *d in axs_btcs_storedBluetoothDevices()) {
             NSString *addr = d[kAxsBtcsDeviceAddress];
             if (![addr isKindOfClass:[NSString class]] || addr.length == 0 || [seen containsObject:addr]) continue;
             [seen addObject:addr];
-            // 复制为可变字典，便于下面按实时状态校正 connected。
             [devices addObject:[d mutableCopy]];
         }
 
-        // —— 实时连接状态校正（关键）——
-        // plist 里的 Connected 是历史残留，不能直接信任。实时来源：
-        //  ① AVAudioSession 当前蓝牙端口名（SpringBoard 常驻，A2DP/HFP 都能可靠拿到）；
-        //  ② TU routeController.routes 里的蓝牙路由名（通话中）；
-        //  ③ BluetoothManager.connectedDevices 的地址（部分进程返回空，作为补充）。
+        // 3) 收集本轮实时信号。
+        NSMutableSet<NSString *> *positiveAddr = [NSMutableSet set];
+        NSMutableSet<NSString *> *negativeAddr = [NSMutableSet set];
+        NSMutableDictionary<NSString *, NSString *> *positiveSource = [NSMutableDictionary dictionary];
         NSMutableSet<NSString *> *liveNames = [NSMutableSet set];
+
+        // 3a) BM 批量 connectedDevices（部分进程为空，作为补充）。
+        for (AxsBtCallSpeakerBluetoothDevice *d in [AxsBtCallSpeakerBluetooth axs_connectedDevices]) {
+            if (d.address.length) {
+                [positiveAddr addObject:d.address];
+                positiveSource[d.address] = @"BM连接数组";
+            }
+        }
+        // 3b) AVAudioSession 当前蓝牙端口名（A2DP/HFP，放音/通话时可靠；空闲时可能为空）。
         for (NSString *n in [self axs_currentBluetoothPortNames]) {
             if ([n isKindOfClass:[NSString class]] && n.length) [liveNames addObject:n];
         }
-        // 注意：缓存刷新（含启动时）不调用 TU 路由，避免启动期触发 TelephonyUtilities 类解析；
-        // 通话中的实时路由切换由 CallRoute 的 pickRoute: 通道负责，不依赖这里的缓存。
-        NSMutableSet<NSString *> *liveAddresses = [NSMutableSet set];
-        for (AxsBtCallSpeakerBluetoothDevice *d in [AxsBtCallSpeakerBluetooth axs_connectedDevices]) {
-            if (d.address.length) [liveAddresses addObject:d.address];
-        }
-
-        NSUInteger liveCount = 0;
+        // 3c) 逐设备 deviceFromAddressString:（对每台已知设备查询，比批量数组更可能拿到状态）。
         for (NSMutableDictionary *item in devices) {
-            if (![item isKindOfClass:[NSMutableDictionary class]]) continue;
             NSString *addr = item[kAxsBtcsDeviceAddress];
-            BOOL live = addr.length > 0 && [liveAddresses containsObject:addr];
-            if (!live) {
-                NSString *name = item[kAxsBtcsDeviceName];
-                NSString *defaultName = item[kAxsBtcsDeviceDefaultName];
-                for (NSString *liveName in liveNames) {
-                    if (([name isKindOfClass:[NSString class]] && name.length &&
-                         axs_btcs_deviceNameMatches(name, liveName)) ||
-                        ([defaultName isKindOfClass:[NSString class]] && defaultName.length &&
-                         axs_btcs_deviceNameMatches(defaultName, liveName))) {
-                        live = YES;
-                        break;
-                    }
+            if (![addr isKindOfClass:[NSString class]] || addr.length == 0) continue;
+            AxsBtCallSpeakerBluetoothDevice *dev = [AxsBtCallSpeakerBluetooth axs_deviceForAddress:addr];
+            if (!dev) continue; // 查询返回 nil = 未知，不算负面
+            if (dev.connected) {
+                [positiveAddr addObject:addr];
+                if (!positiveSource[addr]) positiveSource[addr] = @"BM逐设备查询";
+            } else {
+                [negativeAddr addObject:addr]; // 查到对象且明确未连接
+            }
+        }
+        // 3d) 音频端口名按设备名匹配 → 正面信号。
+        for (NSMutableDictionary *item in devices) {
+            NSString *addr = item[kAxsBtcsDeviceAddress];
+            if (!addr.length || [positiveAddr containsObject:addr]) continue;
+            NSString *name = item[kAxsBtcsDeviceName];
+            NSString *defaultName = item[kAxsBtcsDeviceDefaultName];
+            for (NSString *liveName in liveNames) {
+                if (([name isKindOfClass:[NSString class]] && name.length &&
+                     axs_btcs_deviceNameMatches(name, liveName)) ||
+                    ([defaultName isKindOfClass:[NSString class]] && defaultName.length &&
+                     axs_btcs_deviceNameMatches(defaultName, liveName))) {
+                    [positiveAddr addObject:addr];
+                    positiveSource[addr] = @"音频端口";
+                    break;
                 }
             }
-            item[kAxsBtcsDeviceConnected] = @(live);
-            if (live) liveCount++;
         }
 
+        // 4) 粘性融合：本轮强信号优先；无明确信号时，60s 内的连接证据保留为“已连接”，
+        //    避免“音频暂停导致 AVAudioSession 端口消失”被误判为蓝牙断开。
+        NSDate *now = [NSDate date];
+        const NSTimeInterval kStickyWindow = 60.0;
+        NSUInteger liveCount = 0;
+        for (NSMutableDictionary *item in devices) {
+            NSString *addr = item[kAxsBtcsDeviceAddress];
+            if (!addr.length) continue;
+            NSMutableDictionary *st = self.connectionState[addr];
+            if (!st) {
+                st = [NSMutableDictionary dictionary];
+                self.connectionState[addr] = st;
+            }
+            if ([item[kAxsBtcsDeviceName] isKindOfClass:[NSString class]] &&
+                [(NSString *)item[kAxsBtcsDeviceName] length] && !st[@"name"]) {
+                st[@"name"] = item[kAxsBtcsDeviceName];
+            }
+
+            BOOL connected = NO;
+            NSString *source = nil;
+
+            if ([positiveAddr containsObject:addr]) {
+                connected = YES;
+                source = positiveSource[addr] ?: @"实时信号";
+                st[@"lastPositiveAt"] = now;
+                st[@"connected"] = @YES;
+                st[@"source"] = source;
+            } else if ([negativeAddr containsObject:addr]) {
+                connected = NO;
+                source = @"BM查询未连接";
+                st[@"lastNegativeAt"] = now;
+                st[@"connected"] = @NO;
+                st[@"source"] = source;
+            } else {
+                NSDate *lastPos = [st[@"lastPositiveAt"] isKindOfClass:[NSDate class]] ? st[@"lastPositiveAt"] : nil;
+                NSDate *lastNeg = [st[@"lastNegativeAt"] isKindOfClass:[NSDate class]] ? st[@"lastNegativeAt"] : nil;
+                BOOL posFresh = lastPos && [now timeIntervalSinceDate:lastPos] <= kStickyWindow;
+                BOOL negNewer = lastNeg && (!lastPos || [lastNeg timeIntervalSinceDate:lastPos] > 0);
+                if (posFresh && !negNewer) {
+                    connected = YES;
+                    source = @"粘性记忆";
+                    st[@"connected"] = @YES;
+                    st[@"source"] = source;
+                } else {
+                    connected = NO;
+                    source = st[@"source"] ?: @"未连接";
+                    st[@"connected"] = @NO;
+                }
+            }
+
+            item[kAxsBtcsDeviceConnected] = @(connected);
+            item[@"connectedSource"] = source ?: @"";
+            if (st[@"lastPositiveAt"]) item[@"lastConnectedAt"] = st[@"lastPositiveAt"];
+            if (connected) liveCount++;
+        }
+
+        // 5) 清理已不在设备列表的状态，避免无限增长。
+        NSMutableSet<NSString *> *validAddrs = [NSMutableSet set];
+        for (NSDictionary *item in devices) {
+            if ([item[kAxsBtcsDeviceAddress] isKindOfClass:[NSString class]])
+                [validAddrs addObject:item[kAxsBtcsDeviceAddress]];
+        }
+        for (NSString *addr in self.connectionState.allKeys) {
+            if (![validAddrs containsObject:addr]) [self.connectionState removeObjectForKey:addr];
+        }
+
+        // 6) 写缓存 v2：devices + connectedMap + BM 全局状态 + 当前端口，供面板读取。
+        BOOL bmAudio = [AxsBtCallSpeakerBluetooth axs_audioConnected];
+        BOOL bmMgr = [AxsBtCallSpeakerBluetooth axs_managerConnected];
+        NSMutableDictionary *root = [NSMutableDictionary dictionary];
+        root[@"version"] = @2;
+        root[@"updatedAt"] = now;
+        root[@"devices"] = devices;
+        root[@"connectedMap"] = self.connectionState;
+        root[@"bmAudioConnected"] = @(bmAudio);
+        root[@"bmManagerConnected"] = @(bmMgr);
+        root[@"livePortNames"] = liveNames.allObjects ?: @[];
+
         NSError *error = nil;
-        BOOL ok = axs_btcs_writeDeviceCache(devices, &error);
-        [self axs_log:[NSString stringWithFormat:@"设备缓存已刷新：%lu 台（实时连接 %lu），实时蓝牙端口=[%@]，写入=%d%@",
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:root
+                                                                 format:NSPropertyListBinaryFormat_v1_0
+                                                                options:0 error:&error];
+        BOOL ok = NO;
+        if (data) ok = [data writeToFile:axs_btcs_deviceCachePath() options:NSDataWritingAtomic error:&error];
+
+        [self axs_log:[NSString stringWithFormat:
+                       @"设备缓存已刷新：%lu 台（已连接 %lu），实时端口=[%@]，BM音频=%d BM连接=%d，事件状态=%lu，写入=%d%@",
                        (unsigned long)devices.count, (unsigned long)liveCount,
                        liveNames.count ? [[liveNames allObjects] componentsJoinedByString:@", "] : @"空",
-                       ok,
+                       bmAudio, bmMgr, (unsigned long)self.connectionState.count, ok,
                        ok ? @"" : [NSString stringWithFormat:@" err=%@", error.localizedDescription ?: @""]]];
     } @catch (NSException *e) {
         [self axs_log:[NSString stringWithFormat:@"刷新设备缓存异常: %@", e]];

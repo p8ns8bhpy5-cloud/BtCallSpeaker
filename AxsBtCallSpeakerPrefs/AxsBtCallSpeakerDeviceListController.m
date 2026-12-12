@@ -2,6 +2,7 @@
 #import "AxsBtCallSpeakerDeviceEnumerator.h"
 #import "AxsBtCallSpeakerPreferences.h"
 #import "AxsBtCallSpeakerAddress.h"
+#import "AxsBtCallSpeakerDeviceStore.h"
 
 static NSString *const kAxsPolicySpeaker = @"speaker";
 static NSString *const kAxsPolicyEarpiece = @"earpiece";
@@ -11,6 +12,8 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
 @property (nonatomic, strong) NSDictionary<NSString *, NSString *> *policies;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *names;
 @property (nonatomic, strong) NSDate *lastRefreshPostAt;
+@property (nonatomic, strong) NSTimer *cachePollTimer;
+@property (nonatomic, strong) NSDate *lastCacheMtime;
 @end
 
 @implementation AxsBtCallSpeakerDeviceListController
@@ -33,7 +36,7 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     header.textAlignment = NSTextAlignmentCenter;
     header.font = [UIFont systemFontOfSize:13];
     header.textColor = [UIColor secondaryLabelColor];
-    header.text = @"勾选设备并选择来电方式。\n列表读取系统“设置 → 蓝牙”的历史配对设备；当该设备连接时，来电接通会按所选方式切换音频。";
+    header.text = @"勾选设备并选择来电方式。\n列表读取系统“设置 → 蓝牙”的配对设备并自动刷新连接状态；设备连接后，来电接通会按所选方式切换音频。";
     self.tableView.tableHeaderView = header;
 
     [self axs_reload];
@@ -41,8 +44,50 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    // 进入页面：通知常驻 SpringBoard 立即刷新实时连接缓存，并在其写回后二次读取。
+    // 进入页面：通知常驻 SpringBoard 立即刷新实时连接缓存，并在其写回后多次读取。
     [self axs_refreshFromUser:NO];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self axs_startCachePolling];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    [self axs_stopCachePolling];
+}
+
+/// 轮询 tweak 缓存文件修改时间：SpringBoard 事件驱动刷新并原子写回后，面板无需手动刷新即可更新连接状态。
+- (void)axs_startCachePolling {
+    [self axs_stopCachePolling];
+    self.lastCacheMtime = [self axs_cacheMtime];
+    __weak typeof(self) weakSelf = self;
+    self.cachePollTimer = [NSTimer scheduledTimerWithTimeInterval:0.6
+                                                           repeats:YES
+                                                             block:^(NSTimer *t) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        NSDate *mtime = [strongSelf axs_cacheMtime];
+        if (mtime && (!strongSelf.lastCacheMtime ||
+                      [mtime timeIntervalSinceDate:strongSelf.lastCacheMtime] > 0.05)) {
+            strongSelf.lastCacheMtime = mtime;
+            [strongSelf axs_reload];
+            [strongSelf.tableView reloadData];
+        }
+    }];
+}
+
+- (void)axs_stopCachePolling {
+    [self.cachePollTimer invalidate];
+    self.cachePollTimer = nil;
+}
+
+- (NSDate *)axs_cacheMtime {
+    NSString *path = axs_btcs_deviceCachePath();
+    NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+    id mtime = attr[NSFileModificationDate];
+    return [mtime isKindOfClass:[NSDate class]] ? mtime : nil;
 }
 
 - (void)axs_refresh {
@@ -63,12 +108,15 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     [self axs_reload];
     [self.tableView reloadData];
 
-    // SpringBoard 收到 Darwin 通知后异步刷新并写缓存，延迟 0.8s 再读一次拿到最新连接状态。
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        [self axs_reload];
-        [self.tableView reloadData];
-    });
+    // SpringBoard 收到 Darwin 通知后异步刷新并写缓存；除文件轮询外，再在多个时间点补读，
+    // 覆盖 BM 事件 / 逐设备查询耗时较长的情况。
+    for (NSNumber *delay in @[@0.3, @0.9, @1.8]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [self axs_reload];
+            [self.tableView reloadData];
+        });
+    }
 }
 
 - (void)axs_reload {

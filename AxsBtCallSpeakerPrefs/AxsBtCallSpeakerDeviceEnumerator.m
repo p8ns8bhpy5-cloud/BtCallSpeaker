@@ -199,11 +199,26 @@ static void axs_btcs_prefsLog(NSString *message) {
 
     NSArray *paired = [self axs_devicesFromSelector:@selector(pairedDevices)];
     NSArray *connected = [self axs_devicesFromSelector:@selector(connectedDevices)];
+    NSArray *connecting = [self axs_devicesFromSelector:@selector(connectingDevices)];
     NSArray *ivars = [self axs_devicesFromInternalIvars];
-    [diag addObject:[NSString stringWithFormat:@"BluetoothManager paired=%lu connected=%lu ivar缓存=%lu",
-                     (unsigned long)paired.count, (unsigned long)connected.count, (unsigned long)ivars.count]];
+
+    id mgr = [self axs_sharedManager];
+    BOOL audioConn = NO, mgrConn = NO;
+    if (mgr) {
+        @try {
+            if ([mgr respondsToSelector:@selector(audioConnected)])
+                audioConn = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, @selector(audioConnected));
+            if ([mgr respondsToSelector:@selector(connected)])
+                mgrConn = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, @selector(connected));
+        } @catch (__unused NSException *e) {}
+    }
+    [diag addObject:[NSString stringWithFormat:
+                     @"BluetoothManager paired=%lu connected=%lu connecting=%lu ivar缓存=%lu audioConnected=%d managerConnected=%d",
+                     (unsigned long)paired.count, (unsigned long)connected.count,
+                     (unsigned long)connecting.count, (unsigned long)ivars.count, audioConn, mgrConn]];
     [all addObjectsFromArray:paired];
     [all addObjectsFromArray:connected];
+    [all addObjectsFromArray:connecting];
     [all addObjectsFromArray:ivars];
     return all;
 }
@@ -297,12 +312,35 @@ static void axs_btcs_prefsLog(NSString *message) {
     [diag addObject:[NSString stringWithFormat:@"面板实时蓝牙端口=[%@]",
                      livePortNames.count ? [livePortNames componentsJoinedByString:@", "] : @"空"]];
 
-    // tweak 缓存更新时间，便于判断常驻进程是否及时刷新。
+    // tweak 缓存 v2：更新时间、BM 全局状态、当前端口、connectedMap（常驻 SB 事件驱动的连接状态）。
     NSDictionary *cacheRoot = [NSDictionary dictionaryWithContentsOfFile:cachePath];
     if ([cacheRoot isKindOfClass:[NSDictionary class]]) {
         id updatedAt = cacheRoot[@"updatedAt"];
-        [diag addObject:[NSString stringWithFormat:@"tweak缓存 updatedAt=%@",
-                         [updatedAt isKindOfClass:[NSDate class]] ? updatedAt : @"无"]];
+        NSArray *livePorts = [cacheRoot[@"livePortNames"] isKindOfClass:[NSArray class]] ? cacheRoot[@"livePortNames"] : @[];
+        [diag addObject:[NSString stringWithFormat:
+                         @"tweak缓存 version=%@ updatedAt=%@ bmAudio=%@ bmMgr=%@ 端口=[%@]",
+                         cacheRoot[@"version"] ?: @"?",
+                         [updatedAt isKindOfClass:[NSDate class]] ? updatedAt : @"无",
+                         cacheRoot[@"bmAudioConnected"] ?: @"?",
+                         cacheRoot[@"bmManagerConnected"] ?: @"?",
+                         livePorts.count ? [livePorts componentsJoinedByString:@", "] : @"空"]];
+        NSDictionary *cmap = cacheRoot[@"connectedMap"];
+        if ([cmap isKindOfClass:[NSDictionary class]]) {
+            NSMutableArray<NSString *> *cs = [NSMutableArray array];
+            for (NSString *k in cmap) {
+                NSDictionary *st = cmap[k];
+                if ([st isKindOfClass:[NSDictionary class]]) {
+                    [cs addObject:[NSString stringWithFormat:@"%@:%@/%@",
+                                   k,
+                                   [st[@"connected"] boolValue] ? @"连" : @"断",
+                                   st[@"source"] ?: @"?"]];
+                }
+            }
+            [diag addObject:[NSString stringWithFormat:@"缓存connectedMap(%lu): %@",
+                             (unsigned long)cmap.count, cs.count ? [cs componentsJoinedByString:@"; "] : @"空"]];
+        }
+    } else {
+        [diag addObject:@"tweak缓存读取失败（文件不存在或不可读）"];
     }
 
     NSMutableArray<AxsBtCallSpeakerDeviceInfo *> *result = [NSMutableArray array];
@@ -340,10 +378,14 @@ static void axs_btcs_prefsLog(NSString *message) {
 
         // plist 历史 Connected 原始值仅用于诊断，帮助确认“误显示已连接”是否来自历史残留。
         BOOL plistConnected = [d[kAxsBtcsDevicePlistConnected] boolValue];
+        NSString *connSource = [d[@"connectedSource"] isKindOfClass:[NSString class]] ? d[@"connectedSource"] : @"";
+        NSString *stateText = info.connected
+            ? [NSString stringWithFormat:@"已连%@", connSource.length ? [NSString stringWithFormat:@"(%@)", connSource] : @""]
+            : @"未连";
         [summary addObject:[NSString stringWithFormat:@"%@(%@/%@%@%@)",
                             info.name.length ? info.name : @"?",
                             axs_btcallspeaker_formatAddress(info.address),
-                            info.connected ? @"已连" : @"未连",
+                            stateText,
                             info.source.length ? [NSString stringWithFormat:@"/%@", info.source] : @"",
                             plistConnected ? @"/plist历史Connected=1" : @""]];
     }
