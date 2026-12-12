@@ -308,7 +308,7 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     [nc addObserver:self selector:@selector(axs_onRouteChanged:)
                name:AVAudioSessionRouteChangeNotification object:nil];
     // Config 单例在收到 Darwin 偏好变更并 reload 后，会在主队列 post 同名 NSNotification；
-    // 这里据此实时同步摇一摇开关，用户在面板切换后无需重启电话 App。
+    // 总开关 / 自动切换 / 设备策略均在各读取点实时生效，这里仅保留通知入口（无需额外同步）。
     [nc addObserver:self selector:@selector(axs_onPreferencesChanged:)
                name:AxsBtCallSpeakerPreferencesChanged object:nil];
 
