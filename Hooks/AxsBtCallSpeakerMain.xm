@@ -2,11 +2,13 @@
 //  AxsBtCallSpeakerMain.xm — 蓝牙通话免提 · 入口（rootless / NathanLR + ElleKit）
 //
 //  本文件只使用 Logos 的 %ctor，不使用 %hook：核心逻辑通过系统通知
-//  （TUCallCenter 通话状态）、公开 CallKit CXCallObserver 与 AVAudioSession
-//  路由 API 驱动，不需要 method swizzle，因此不引用 MSHookMessageEx、
-//  不链接 CydiaSubstrate，可在仅有 libellekit 的电话进程正常注入。
+//  （TUCallCenter 通话状态）、公开 CallKit CXCallObserver、AVAudioSession 路由
+//  与 CoreMotion 摇一摇驱动，不需要 method swizzle，因此不引用 MSHookMessageEx、
+//  不链接 CydiaSubstrate，可在仅有 libellekit 的电话 / InCallService / SpringBoard
+//  进程正常注入。
 //
-//  延迟 1 秒启动，等电话进程的 TUCallCenter / AVAudioSession 就绪。
+//  ctor 内先同步触发一次“加载即写日志”，再延迟 0.5 秒启动完整监听，
+//  以便在真机上仅凭日志文件就能确认 dylib 是否注入成功。
 // =============================================================================
 
 #import <UIKit/UIKit.h>
@@ -14,11 +16,9 @@
 
 %ctor {
     @autoreleasepool {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            @try {
-                [AxsBtCallSpeakerManager axs_start];
-            } @catch (__unused NSException *e) {}
-        });
+        // 立即启动：Manager 内部会第一时间写“已加载”诊断日志（不依赖配置/通知）。
+        @try {
+            [AxsBtCallSpeakerManager axs_start];
+        } @catch (__unused NSException *e) {}
     }
 }

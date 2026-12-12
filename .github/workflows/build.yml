@@ -46,7 +46,7 @@ jobs:
       - name: Bump Package Version
         id: bump
         run: |
-          VERSION="1.0.0-${{ github.run_number }}"
+          VERSION="1.1.0-${{ github.run_number }}"
           echo "Using version: $VERSION"
           sed -i '' "s/^Version: .*/Version: ${VERSION}/" control
           echo "package_version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -106,7 +106,19 @@ jobs:
             echo "::error::dylib 不应出现在 TweakInject"
             exit 1
           fi
-          echo "✓ dylib/plist 位于 DynamicLibraries"
+          if ! grep -q 'var/jb/Library/PreferenceLoader/Preferences/AxsBtCallSpeakerPrefs.plist' "$LIST"; then
+            echo "::error::PreferenceLoader 入口 plist 缺失"
+            exit 1
+          fi
+          if ! grep -q 'var/jb/Library/PreferenceBundles/AxsBtCallSpeakerPrefs.bundle/AxsBtCallSpeakerRoot.plist' "$LIST"; then
+            echo "::error::设置面板 Root.plist 缺失"
+            exit 1
+          fi
+          if ! grep -q 'var/jb/Library/PreferenceBundles/AxsBtCallSpeakerPrefs.bundle/AxsBtCallSpeakerPrefs' "$LIST"; then
+            echo "::error::PreferenceBundle 主二进制缺失"
+            exit 1
+          fi
+          echo "✓ dylib/plist 位于 DynamicLibraries，PreferenceLoader 面板齐全"
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
