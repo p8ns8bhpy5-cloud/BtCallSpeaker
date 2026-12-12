@@ -22,7 +22,7 @@ static NSString *const kAxsTUCallCenterResetNotification = @"TUCallCenterResetCa
 static NSString *const kAxsLogFileName = @"BtCallSpeaker.log";
 
 // 插件版本（与 control / Info.plist / build.yml 保持一致），启动日志打印以便真机核对实际运行版本。
-static NSString *const kAxsVersion = @"1.3.1";
+static NSString *const kAxsVersion = @"1.4.0";
 
 // 面板打开“选择蓝牙设备”页时 post，让常驻 SpringBoard 立即刷新实时连接缓存。
 static NSString *const kAxsRefreshDevicesNotification = @"com.axs.btcallspeaker.refresh-devices";
@@ -64,6 +64,17 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
 @property (nonatomic, strong) AxsBtCallSpeakerCallRoute *callRoute;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableDictionary *> *connectionState; // addr -> 连接状态/时间/来源
 @property (nonatomic, assign) BOOL cacheRefreshPending;
+
+// 贴耳自动切听筒（接近传感器）
+@property (nonatomic, assign) BOOL proximityMonitoring;   // 传感器是否已启用
+@property (nonatomic, assign) BOOL proximityCovered;       // 当前是否贴耳
+@property (nonatomic, assign) BOOL proximityObserverInstalled;
+
+// 微信进程内通话检测（微信不走系统 TU 蜂窝通道，用 CXCall + AVAudioSession 模式轮询）
+@property (nonatomic, assign) BOOL wechatProcess;
+@property (nonatomic, strong) NSTimer *wechatMonitorTimer;
+@property (nonatomic, assign) BOOL wechatCallActive;        // 微信侧检测到的通话状态（去重）
+@property (nonatomic, assign) BOOL wechatDiagnosticsLogged;
 @end
 
 @implementation AxsBtCallSpeakerManager
@@ -115,10 +126,20 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     return _callRoute;
 }
 
+- (BOOL)axs_isWeChatProcess {
+    if (self.wechatProcess) return YES;
+    NSString *bid = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
+    NSString *pname = [NSProcessInfo processInfo].processName ?: @"";
+    BOOL isWX = [bid isEqualToString:@"com.tencent.xin"] || [pname isEqualToString:@"WeChat"];
+    if (isWX) self.wechatProcess = YES;
+    return isWX;
+}
+
 - (void)axs_bootstrap {
     // 1) ctor 阶段只做安全的文件日志与进程信息记录，确保能判断 dylib 是否注入。
     [self axs_openLog];
     [self axs_log:[NSString stringWithFormat:@"================ 蓝牙通话免提 v%@ 启动 ================", kAxsVersion]];
+    [self axs_log:[NSString stringWithFormat:@"进程类型=%@", [self axs_isWeChatProcess] ? @"微信(WeChat)" : @"系统/电话进程"]];
     [self axs_log:[NSString stringWithFormat:@"日志文件路径=%@", self.logPath ?: @"<所有候选路径均不可写>"]];
     [self axs_log:[NSString stringWithFormat:@"进程=%@ PID=%d 注入镜像=%s",
                   [NSProcessInfo processInfo].processName ?: @"?",
@@ -156,6 +177,12 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
 
     [self axs_installNotifications];
     [self axs_installCallObserver];
+
+    // 微信进程：启动通话状态轮询（微信语音/视频不走系统 TU 蜂窝通道）。
+    if ([self axs_isWeChatProcess]) {
+        [self axs_startWeChatMonitor];
+        [self axs_logWeChatDiagnostics];
+    }
 
     dispatch_async(self.workQueue, ^{
         @try {
@@ -918,6 +945,9 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     }
     [self axs_startRouteGuard];
 
+    // 贴耳自动切听筒：通话接通后启用接近传感器（开关默认开）。
+    [self axs_startProximityMonitoring];
+
     // 通话路由控制器通常在接通后才就绪，延迟打印一次完整路由表，便于真机确认 TU 通道。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -934,7 +964,9 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     [self axs_log:[NSString stringWithFormat:@"通话结束（来源 %@），恢复系统默认路由。", source]];
     self.callActive = NO;
     self.targetPolicy = nil;
+    self.wechatCallActive = NO;
     [self axs_stopRouteGuard];
+    [self axs_stopProximityMonitoring];
     [self axs_restoreDefaultRoute];
 }
 
@@ -947,6 +979,15 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     }
     if (![self axs_boolConfig:@"autoRoute" default:YES]) {
         [self axs_log:[NSString stringWithFormat:@"[%@] 自动切换已关闭，跳过。", reason]];
+        return;
+    }
+    // 贴耳期间由接近传感器接管为听筒，快速重试序列不得把它覆盖回蓝牙策略；
+    // 仅更新“拿开后要恢复的目标策略”，不立即切换。
+    if (self.proximityMonitoring && self.proximityCovered) {
+        NSString *resolved = [self axs_resolvePolicy];
+        if (resolved.length) self.targetPolicy = resolved;
+        [self axs_log:[NSString stringWithFormat:@"[%@] 贴耳中，保持听筒；已记录拿开后恢复策略=%@。",
+                      reason, resolved ?: @"<无>"]];
         return;
     }
     NSString *policy = [self axs_resolvePolicy];
@@ -989,6 +1030,13 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
 /// 直到 AVAudioSession 报告目标端口。
 - (void)axs_ensureRouteForPolicy:(NSString *)policy reason:(NSString *)reason {
     if (!self.callActive || policy.length == 0) return;
+
+    // 微信进程：TUCallCenter 蜂窝通道不可用，走进程内 AVAudioSession 强制路由（见专用方法）。
+    if ([self axs_isWeChatProcess]) {
+        [self axs_ensureWeChatRouteForPolicy:policy reason:reason];
+        return;
+    }
+
     BOOL wantSpeaker = [policy isEqualToString:kAxsPolicySpeaker];
     NSString *tag = wantSpeaker ? @"扬声器" : @"听筒";
 
@@ -1096,9 +1144,16 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     self.routeGuardTimer = nil;
 }
 
+/// 守护实际应保持的策略：贴耳时强制听筒，拿开后回到本轮蓝牙策略。
+- (NSString *)axs_effectiveGuardPolicy {
+    if (self.proximityMonitoring && self.proximityCovered) return kAxsPolicyEarpiece;
+    return self.targetPolicy;
+}
+
 - (void)axs_routeGuardTick {
     @try {
-    if (!self.callActive || !self.targetPolicy.length) { [self axs_stopRouteGuard]; return; }
+    NSString *guardPolicy = [self axs_effectiveGuardPolicy];
+    if (!self.callActive || !guardPolicy.length) { [self axs_stopRouteGuard]; return; }
     // 守护只在“实际纠正”时计数；通话稳定后 satisfied=YES 直接返回，不会耗尽上限。
     if (self.routeGuardCount >= 40) {
         [self axs_stopRouteGuard];
@@ -1108,23 +1163,201 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     // 与快速重试序列共享最小间隔，避免同一时刻叠加 pick。
     if (self.lastOverrideAt && [[NSDate date] timeIntervalSinceDate:self.lastOverrideAt] < 0.35) return;
 
-    BOOL wantSpeaker = [self.targetPolicy isEqualToString:kAxsPolicySpeaker];
+    BOOL wantSpeaker = [guardPolicy isEqualToString:kAxsPolicySpeaker];
     // 以 AVAudioSession 实际输出为唯一判据（TU pickedRoute 在通话建立初期可能与实际不一致）。
     BOOL satisfied = wantSpeaker ? [self axs_isSpeakerOutputActive] : [self axs_isReceiverOutputActive];
     if (satisfied) return;
 
-    // 仅当蓝牙仍连接时才需要对抗拉回；若蓝牙已断开，系统默认路由本身即合理。
+    // 贴耳切听筒时不受“蓝牙是否连接”限制（用户主动贴耳，必须落到听筒）。
+    BOOL proximityOverride = (self.proximityMonitoring && self.proximityCovered);
+    // 其余情况仅当蓝牙仍连接时才需要对抗拉回；若蓝牙已断开，系统默认路由本身即合理。
     BOOL bt = [self axs_isBluetoothConnectedViaAudioSession] ||
               [AxsBtCallSpeakerBluetooth axs_connectedDevices].count > 0;
-    if (!bt) return;
+    if (!proximityOverride && !bt) return;
 
     self.routeGuardCount++;
     BOOL tuPicked = wantSpeaker ? [self.callRoute isSpeakerPicked] : [self.callRoute isReceiverPicked];
-    [self axs_log:[NSString stringWithFormat:@"守护：实际输出偏离目标(%@)（第 %ld 次，TU picked=%d），强制重新 pick。",
-                  self.targetPolicy, (long)self.routeGuardCount, tuPicked]];
-    [self axs_ensureRouteForPolicy:self.targetPolicy reason:@"守护"];
+    [self axs_log:[NSString stringWithFormat:@"守护：实际输出偏离目标(%@%@)（第 %ld 次，TU picked=%d），强制重新 pick。",
+                  guardPolicy, proximityOverride ? @"/贴耳" : @"", (long)self.routeGuardCount, tuPicked]];
+    [self axs_ensureRouteForPolicy:guardPolicy reason:@"守护"];
     } @catch (NSException *e) {
         [self axs_log:[NSString stringWithFormat:@"路由守护异常(已捕获): %@", e]];
+    }
+}
+
+#pragma mark - 贴耳自动切听筒（接近传感器）
+
+- (void)axs_startProximityMonitoring {
+    if (![self axs_boolConfig:@"proximityToEarpiece" default:YES]) {
+        [self axs_log:@"贴耳功能已关闭（proximityToEarpiece=0），不启用传感器。"];
+        return;
+    }
+    if (self.proximityMonitoring) return;
+    @try {
+        UIDevice *device = [UIDevice currentDevice];
+        device.proximityMonitoringEnabled = YES;
+        // 部分进程/设备上设置后 isProximityMonitoringEnabled 仍为 NO（传感器不可用），记录但不报错。
+        if (!device.isProximityMonitoringEnabled) {
+            [self axs_log:@"贴耳：接近传感器在本进程不可用（isProximityMonitoringEnabled=NO），跳过。"];
+            return;
+        }
+        self.proximityMonitoring = YES;
+        if (!self.proximityObserverInstalled) {
+            [[NSNotificationCenter defaultCenter] addObserver:self
+                                                     selector:@selector(axs_onProximityStateChanged:)
+                                                         name:UIDeviceProximityStateDidChangeNotification
+                                                       object:nil];
+            self.proximityObserverInstalled = YES;
+        }
+        [self axs_log:[NSString stringWithFormat:@"贴耳监控已启动，当前 proximityState=%d", device.proximityState]];
+    } @catch (NSException *e) {
+        [self axs_log:[NSString stringWithFormat:@"贴耳监控启动异常(已捕获): %@", e]];
+    }
+}
+
+- (void)axs_stopProximityMonitoring {
+    if (!self.proximityMonitoring && !self.proximityObserverInstalled) return;
+    self.proximityMonitoring = NO;
+    self.proximityCovered = NO;
+    if (self.proximityObserverInstalled) {
+        [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                        name:UIDeviceProximityStateDidChangeNotification
+                                                      object:nil];
+        self.proximityObserverInstalled = NO;
+    }
+    @try {
+        [UIDevice currentDevice].proximityMonitoringEnabled = NO;
+    } @catch (__unused NSException *e) {}
+}
+
+- (void)axs_onProximityStateChanged:(NSNotification *)note {
+    BOOL covered = NO;
+    @try {
+        covered = [UIDevice currentDevice].proximityState;
+    } @catch (__unused NSException *e) {}
+    self.proximityCovered = covered;
+    [self axs_log:[NSString stringWithFormat:@"贴耳状态变化：%@", covered ? @"贴耳 → 强制听筒" : @"拿开 → 恢复所选策略"]];
+    if (!self.callActive) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (covered) {
+            // 贴耳：无论蓝牙策略是免提还是听筒，都强制落到内置听筒。
+            [self axs_ensureRouteForPolicy:kAxsPolicyEarpiece reason:@"贴耳"];
+        } else {
+            // 拿开：恢复本轮蓝牙策略（speaker 则回免提，earpiece 则保持听筒）。
+            NSString *policy = self.targetPolicy.length ? self.targetPolicy : [self axs_resolvePolicy];
+            if (policy.length) [self axs_ensureRouteForPolicy:policy reason:@"拿开恢复"];
+        }
+    });
+}
+
+#pragma mark - 微信通话支持（进程内 AVAudioSession 路由 + 通话检测）
+
+- (void)axs_startWeChatMonitor {
+    [self axs_stopWeChatMonitor];
+    __weak typeof(self) weakSelf = self;
+    self.wechatMonitorTimer = [NSTimer scheduledTimerWithTimeInterval:1.2
+                                                               repeats:YES
+                                                                 block:^(NSTimer *t) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf axs_weChatMonitorTick];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:self.wechatMonitorTimer forMode:NSRunLoopCommonModes];
+    [self axs_log:@"微信通话监控已启动（1.2s 轮询 CXCall + 音频会话模式）。"];
+}
+
+- (void)axs_stopWeChatMonitor {
+    [self.wechatMonitorTimer invalidate];
+    self.wechatMonitorTimer = nil;
+}
+
+- (void)axs_weChatMonitorTick {
+    if (![self axs_boolConfig:@"wechatSupport" default:YES]) return;
+    BOOL inCall = [self axs_weChatCallActive];
+    if (inCall && !self.callActive) {
+        self.wechatCallActive = YES;
+        [self axs_log:@"★ 检测到微信通话（CXCall/VoiceChat），开始判断蓝牙策略。"];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self axs_handleCallConnectedWithSource:@"WeChat检测"];
+        });
+    } else if (!inCall && self.callActive && self.wechatCallActive) {
+        self.wechatCallActive = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self axs_handleCallEndedWithSource:@"WeChat检测结束"];
+        });
+    }
+}
+
+/// 微信通话判定：CallKit CXCall 有 connected 且未结束，或音频会话处于 VoiceChat 通话模式。
+- (BOOL)axs_weChatCallActive {
+    @try {
+        // 1) CallKit 通话（微信若走 CallKit 会出现在这里）。
+        NSArray<CXCall *> *calls = self.callObserver.calls;
+        for (CXCall *c in calls) {
+            if ([c isKindOfClass:[CXCall class]] && c.hasConnected && !c.hasEnded) return YES;
+        }
+        // 2) 音频会话进入 PlayAndRecord + VoiceChat（微信 VoIP 通话的典型模式）。
+        AVAudioSession *s = [AVAudioSession sharedInstance];
+        if ([s.category isEqualToString:AVAudioSessionCategoryPlayAndRecord] &&
+            [s.mode isEqualToString:AVAudioSessionModeVoiceChat]) {
+            return YES;
+        }
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+/// 微信进程内路由切换：TU 不可用，用 AVAudioSession 类别 + overrideOutputAudioPort 强制。
+- (void)axs_ensureWeChatRouteForPolicy:(NSString *)policy reason:(NSString *)reason {
+    if (!self.callActive || policy.length == 0) return;
+    BOOL wantSpeaker = [policy isEqualToString:kAxsPolicySpeaker];
+    NSString *tag = wantSpeaker ? @"微信扬声器" : @"微信听筒";
+
+    BOOL avOk = wantSpeaker ? [self axs_isSpeakerOutputActive] : [self axs_isReceiverOutputActive];
+    if (avOk) return;
+
+    if (wantSpeaker) {
+        [self axs_configureSessionForSpeaker];
+        [self axs_forceSpeakerViaAVSession];
+    } else {
+        [self axs_configureSessionForEarpiece];
+        [self axs_forceEarpieceViaAVSession];
+    }
+    self.lastOverrideAt = [NSDate date];
+    [self axs_log:[NSString stringWithFormat:@"[%@] 已发起进程内路由切换（%@）", tag, reason]];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @try {
+            BOOL avNow = wantSpeaker ? [self axs_isSpeakerOutputActive] : [self axs_isReceiverOutputActive];
+            [self axs_log:[NSString stringWithFormat:@"[%@] 验证(%@) AVAudioSession目标=%d 当前路由=%@",
+                          tag, reason, avNow, [self axs_routeDescription]]];
+        } @catch (__unused NSException *e) {}
+    });
+}
+
+/// 微信进程诊断：版本、音频会话、微信 VoIP 私有类是否存在（供真机回传定位）。
+- (void)axs_logWeChatDiagnostics {
+    if (self.wechatDiagnosticsLogged) return;
+    self.wechatDiagnosticsLogged = YES;
+    @try {
+        NSString *wxVersion = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+        NSString *wxBuild = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
+        [self axs_log:[NSString stringWithFormat:@"微信版本=%@(%@)", wxVersion, wxBuild]];
+
+        AVAudioSession *s = [AVAudioSession sharedInstance];
+        [self axs_log:[NSString stringWithFormat:@"微信音频会话 category=%@ mode=%@ route=%@",
+                      s.category ?: @"<nil>", s.mode ?: @"<nil>", [self axs_routeDescription]]];
+
+        NSArray<NSString *> *probeClasses = @[@"VoipCXMgr", @"VoipUIManager", @"VoipCXCall",
+                                              @"WCAudioSession", @"WCAudioSessionMgr", @"MMVoIPCall"];
+        NSMutableArray<NSString *> *present = [NSMutableArray array];
+        for (NSString *name in probeClasses) {
+            if (NSClassFromString(name)) [present addObject:name];
+        }
+        [self axs_log:[NSString stringWithFormat:@"微信 VoIP 私有类探测：存在=[%@]（缺失属正常，仅作版本参考）",
+                      present.count ? [present componentsJoinedByString:@", "] : @"无"]];
+    } @catch (NSException *e) {
+        [self axs_log:[NSString stringWithFormat:@"微信诊断异常(已捕获): %@", e]];
     }
 }
 

@@ -31,8 +31,8 @@
 @implementation AxsBtCallSpeakerHeaderView
 
 + (CGFloat)axs_heightForWidth:(CGFloat)width {
-    // 固定高度：上排图标/标题 56 + 间距 14 + 状态卡 62 + 上下边距 28
-    return 160;
+    // 精简高度：上排图标/标题 44 + 间距 12 + 状态卡 58 + 上下边距 24
+    return 138;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -55,16 +55,18 @@
         [self addSubview:_iconView];
 
         _titleLabel = [[UILabel alloc] init];
-        _titleLabel.font = [UIFont systemFontOfSize:21 weight:UIFontWeightBold];
+        _titleLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
         _titleLabel.textColor = [UIColor labelColor];
         _titleLabel.text = @"蓝牙通话免提";
         [self addSubview:_titleLabel];
 
         _subtitleLabel = [[UILabel alloc] init];
-        _subtitleLabel.font = [UIFont systemFontOfSize:13];
+        _subtitleLabel.font = [UIFont systemFontOfSize:12];
         _subtitleLabel.textColor = [UIColor secondaryLabelColor];
-        _subtitleLabel.numberOfLines = 2;
-        _subtitleLabel.text = @"连接指定蓝牙后，来电接通自动切到手机扬声器免提或听筒";
+        _subtitleLabel.numberOfLines = 1;
+        _subtitleLabel.adjustsFontSizeToFitWidth = YES;
+        _subtitleLabel.minimumScaleFactor = 0.8;
+        _subtitleLabel.text = @"连接指定蓝牙，来电接通自动免提或听筒";
         [self addSubview:_subtitleLabel];
 
         _cardView = [[UIView alloc] init];
@@ -138,18 +140,19 @@
         CGFloat w = self.bounds.size.width;
         if (w <= 0) return;
         CGFloat side = 16;
-        CGFloat top = 14;
-        CGFloat iconSize = 56;
+        CGFloat top = 12;
+        CGFloat iconSize = 44;
 
         self.iconView.frame = CGRectMake(side, top, iconSize, iconSize);
+        self.iconView.layer.cornerRadius = 10;
 
-        CGFloat textX = side + iconSize + 14;
+        CGFloat textX = side + iconSize + 12;
         CGFloat textW = MAX(w - textX - side, 40);
-        self.titleLabel.frame = CGRectMake(textX, top + 2, textW, 26);
-        self.subtitleLabel.frame = CGRectMake(textX, top + 32, textW, 34);
+        self.titleLabel.frame = CGRectMake(textX, top + 1, textW, 22);
+        self.subtitleLabel.frame = CGRectMake(textX, top + 25, textW, 20);
 
-        CGFloat cardY = top + iconSize + 14;
-        CGFloat cardH = 62;
+        CGFloat cardY = top + iconSize + 12;
+        CGFloat cardH = 58;
         CGFloat cardW = w - side * 2;
         self.cardView.frame = CGRectMake(side, cardY, cardW, cardH);
 

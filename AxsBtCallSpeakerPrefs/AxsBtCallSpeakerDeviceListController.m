@@ -8,14 +8,13 @@
 static NSString *const kAxsPolicySpeaker = @"speaker";
 static NSString *const kAxsPolicyEarpiece = @"earpiece";
 
-#pragma mark - 设备行 Cell（分类图标 + 名称/MAC + 状态 + 策略胶囊）
+#pragma mark - 设备行 Cell（仿系统蓝牙：左侧名称，右侧状态 + 蓝色 ⓘ 按钮）
 
 @interface AxsBtCallSpeakerDeviceCell : UITableViewCell
-@property (nonatomic, strong) UIImageView *catIconView;
 @property (nonatomic, strong) UILabel *nameLabel;
-@property (nonatomic, strong) UILabel *subLabel;
-@property (nonatomic, strong) UILabel *badgeLabel;
-@property (nonatomic, strong) UIView *selectionRing;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UIButton *infoButton;
+@property (nonatomic, copy) void (^onInfoTapped)(void);
 - (void)axs_configureWithDevice:(AxsBtCallSpeakerDeviceInfo *)device policy:(NSString *)policy;
 @end
 
@@ -27,98 +26,72 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
         self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
         self.contentView.backgroundColor = [UIColor clearColor];
 
-        _catIconView = [[UIImageView alloc] init];
-        _catIconView.contentMode = UIViewContentModeScaleAspectFit;
-        [self.contentView addSubview:_catIconView];
-
         _nameLabel = [[UILabel alloc] init];
-        _nameLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+        _nameLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
         _nameLabel.textColor = [UIColor labelColor];
+        _nameLabel.numberOfLines = 1;
         [self.contentView addSubview:_nameLabel];
 
-        _subLabel = [[UILabel alloc] init];
-        _subLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
-        _subLabel.textColor = [UIColor secondaryLabelColor];
-        [self.contentView addSubview:_subLabel];
+        _statusLabel = [[UILabel alloc] init];
+        _statusLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightRegular];
+        _statusLabel.textAlignment = NSTextAlignmentRight;
+        _statusLabel.numberOfLines = 1;
+        [self.contentView addSubview:_statusLabel];
 
-        _badgeLabel = [[UILabel alloc] init];
-        _badgeLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-        _badgeLabel.textAlignment = NSTextAlignmentCenter;
-        _badgeLabel.layer.cornerRadius = 11;
-        _badgeLabel.layer.masksToBounds = YES;
-        [self.contentView addSubview:_badgeLabel];
-
-        _selectionRing = [[UIView alloc] init];
-        _selectionRing.layer.cornerRadius = 13;
-        _selectionRing.layer.borderWidth = 2;
-        _selectionRing.hidden = YES;
-        [self.contentView addSubview:_selectionRing];
+        _infoButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIImage *infoImg = [UIImage systemImageNamed:@"info.circle"];
+        [_infoButton setImage:infoImg forState:UIControlStateNormal];
+        _infoButton.tintColor = [UIColor systemBlueColor];
+        _infoButton.contentMode = UIViewContentModeScaleAspectFit;
+        [_infoButton addTarget:self action:@selector(axs_infoTapped) forControlEvents:UIControlEventTouchUpInside];
+        [self.contentView addSubview:_infoButton];
     }
     return self;
 }
 
-- (void)axs_configureWithDevice:(AxsBtCallSpeakerDeviceInfo *)d policy:(NSString *)policy {
-    // 分类图标（圆角浅色底 + SF Symbol）
-    UIImageView *icon = [AxsBtCallSpeakerUI axs_deviceIconViewForName:d.name size:44];
-    self.catIconView.image = icon.image;
-    self.catIconView.backgroundColor = icon.backgroundColor;
-    self.catIconView.layer.cornerRadius = 11;
-    self.catIconView.layer.masksToBounds = YES;
-    self.catIconView.tintColor = icon.tintColor;
+- (void)axs_infoTapped {
+    if (self.onInfoTapped) self.onInfoTapped();
+}
 
+- (void)axs_configureWithDevice:(AxsBtCallSpeakerDeviceInfo *)d policy:(NSString *)policy {
     self.nameLabel.text = d.name.length ? d.name : @"未知蓝牙设备";
 
-    NSString *mac = axs_btcallspeaker_formatAddress(d.address);
-    NSString *state = d.connected ? @"已连接" : (d.paired ? @"已配对 · 未连接" : @"未配对");
-    NSMutableArray<NSString *> *sub = [NSMutableArray arrayWithObject:mac];
-    if (d.audioDevice) [sub addObject:@"音频设备"];
-    self.subLabel.text = [sub componentsJoinedByString:@"  ·  "];
-
-    // 连接状态已并入副标题（绿色仅用于在线语义，这里保留 state 供后续扩展）
-    (void)state;
-
-    // 策略胶囊 + 选中描边
-    BOOL selected = policy.length > 0;
-    self.selectionRing.hidden = !selected;
+    // 右侧状态：已设策略优先显示策略（蓝=免提 / 绿=听筒），否则显示连接状态（绿=已连接 / 灰=未连接）。
     if ([policy isEqualToString:kAxsPolicySpeaker]) {
-        self.badgeLabel.text = @"  来电免提  ";
-        self.badgeLabel.textColor = [UIColor systemBlueColor];
-        self.badgeLabel.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.14];
-        self.selectionRing.layer.borderColor = [UIColor systemBlueColor].CGColor;
+        self.statusLabel.text = @"来电免提";
+        self.statusLabel.textColor = [UIColor systemBlueColor];
     } else if ([policy isEqualToString:kAxsPolicyEarpiece]) {
-        self.badgeLabel.text = @"  来电听筒  ";
-        self.badgeLabel.textColor = [UIColor systemGreenColor];
-        self.badgeLabel.backgroundColor = [[UIColor systemGreenColor] colorWithAlphaComponent:0.14];
-        self.selectionRing.layer.borderColor = [UIColor systemGreenColor].CGColor;
+        self.statusLabel.text = @"来电听筒";
+        self.statusLabel.textColor = [UIColor systemGreenColor];
+    } else if (d.connected) {
+        self.statusLabel.text = @"已连接";
+        self.statusLabel.textColor = [UIColor systemGreenColor];
     } else {
-        self.badgeLabel.text = @"  未启用  ";
-        self.badgeLabel.textColor = [UIColor tertiaryLabelColor];
-        self.badgeLabel.backgroundColor = [[UIColor tertiaryLabelColor] colorWithAlphaComponent:0.12];
+        self.statusLabel.text = @"未连接";
+        self.statusLabel.textColor = [UIColor secondaryLabelColor];
     }
-    [self.badgeLabel sizeToFit];
-    self.badgeLabel.layer.cornerRadius = 11;
+    [self.statusLabel sizeToFit];
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.contentView.bounds.size.width;
     CGFloat h = self.contentView.bounds.size.height;
-    CGFloat side = 16;
+    CGFloat side = 20;
+    CGFloat infoSize = 28;
+    CGFloat infoRight = 16;
 
-    CGFloat iconSize = 44;
-    self.catIconView.frame = CGRectMake(side, (h - iconSize) / 2.0, iconSize, iconSize);
+    // ⓘ 按钮固定在最右，保留足够点击热区。
+    self.infoButton.frame = CGRectMake(w - infoRight - infoSize, (h - infoSize) / 2.0, infoSize, infoSize);
 
-    CGFloat badgeW = self.badgeLabel.bounds.size.width;
-    CGFloat badgeH = 22;
-    self.badgeLabel.frame = CGRectMake(w - side - badgeW, (h - badgeH) / 2.0, badgeW, badgeH);
+    CGFloat statusW = self.statusLabel.bounds.size.width;
+    CGFloat statusH = 20;
+    CGFloat statusRight = infoRight + infoSize + 10;
+    self.statusLabel.frame = CGRectMake(w - statusRight - statusW, (h - statusH) / 2.0, statusW, statusH);
 
-    CGFloat textX = side + iconSize + 12;
-    CGFloat textW = w - textX - side - badgeW - 10;
-    self.nameLabel.frame = CGRectMake(textX, 11, textW, 20);
-    self.subLabel.frame = CGRectMake(textX, 33, textW, 15);
-
-    // 选中描边环（包住图标）
-    self.selectionRing.frame = CGRectMake(side - 3, (h - iconSize) / 2.0 - 3, iconSize + 6, iconSize + 6);
+    CGFloat textX = side;
+    CGFloat textW = w - textX - statusRight - statusW - 12;
+    self.nameLabel.frame = CGRectMake(textX, 0, MAX(textW, 40), h);
 }
 
 @end
@@ -132,9 +105,8 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
 @property (nonatomic, strong) NSDate *lastRefreshPostAt;
 @property (nonatomic, strong) NSTimer *cachePollTimer;
 @property (nonatomic, strong) NSDate *lastCacheMtime;
-@property (nonatomic, strong) UIView *summaryHeader;
-@property (nonatomic, strong) UILabel *summaryLabel;
 @property (nonatomic, strong) UIView *emptyView;
+@property (nonatomic, copy) NSString *footerSummary;
 @end
 
 @implementation AxsBtCallSpeakerDeviceListController
@@ -146,10 +118,13 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
     self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    self.tableView.rowHeight = 68;
-    self.tableView.estimatedRowHeight = 68;
-    self.tableView.separatorInset = UIEdgeInsetsMake(0, 72, 0, 16);
+    self.tableView.rowHeight = 58;
+    self.tableView.estimatedRowHeight = 58;
+    // 仿系统蓝牙：分割线从设备名左侧对齐，右侧留 16。
+    self.tableView.separatorInset = UIEdgeInsetsMake(0, 20, 0, 16);
     self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    // 不使用 tableHeaderView（避免 PS/自定义布局下宽度异常导致头部溢出屏幕）；统计信息走 section footer。
+    self.tableView.tableHeaderView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, 8)];
 
     UIBarButtonItem *refresh = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
                                                                              target:self
@@ -161,33 +136,8 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     [rc addTarget:self action:@selector(axs_pullToRefresh) forControlEvents:UIControlEventValueChanged];
     self.tableView.refreshControl = rc;
 
-    [self axs_setupSummaryHeader];
     [self axs_setupEmptyView];
     [self axs_reload];
-}
-
-- (void)axs_setupSummaryHeader {
-    self.summaryHeader = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 86)];
-    self.summaryHeader.backgroundColor = [UIColor clearColor];
-
-    UIView *card = [AxsBtCallSpeakerUI axs_cardView];
-    card.frame = CGRectMake(16, 8, self.view.bounds.size.width - 32, 62);
-    [self.summaryHeader addSubview:card];
-
-    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"waveform"]];
-    icon.tintColor = [AxsBtCallSpeakerUI axs_themeColor];
-    icon.contentMode = UIViewContentModeScaleAspectFit;
-    icon.frame = CGRectMake(16, 19, 24, 24);
-    [card addSubview:icon];
-
-    self.summaryLabel = [[UILabel alloc] init];
-    self.summaryLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-    self.summaryLabel.textColor = [UIColor secondaryLabelColor];
-    self.summaryLabel.numberOfLines = 0;
-    self.summaryLabel.frame = CGRectMake(50, 10, self.view.bounds.size.width - 32 - 50 - 16, 44);
-    [card addSubview:self.summaryLabel];
-
-    self.tableView.tableHeaderView = self.summaryHeader;
 }
 
 - (void)axs_setupEmptyView {
@@ -233,17 +183,11 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    // 只校正空状态视图宽度；本页不使用自定义 tableHeaderView，从根本上避免头部溢出。
     CGFloat w = self.tableView.bounds.size.width;
-    if (self.summaryHeader.bounds.size.width != w) {
-        CGRect f = self.summaryHeader.frame;
-        f.size.width = w;
-        self.summaryHeader.frame = f;
-        UIView *card = self.summaryHeader.subviews.firstObject;
-        card.frame = CGRectMake(16, 8, w - 32, 62);
-        self.summaryLabel.frame = CGRectMake(50, 10, w - 32 - 50 - 16, 44);
-        self.tableView.tableHeaderView = self.summaryHeader;
+    if (w > 0) {
+        self.emptyView.frame = CGRectMake(0, 0, w, 300);
     }
-    self.emptyView.frame = CGRectMake(0, 0, w, 300);
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -368,10 +312,10 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
         else if ([p isEqualToString:kAxsPolicyEarpiece]) earpiece++;
     }
     if (self.devices.count == 0) {
-        self.summaryLabel.text = @"正在读取系统蓝牙配对记录…";
+        self.footerSummary = @"正在读取系统蓝牙配对记录…";
     } else {
-        self.summaryLabel.text = [NSString stringWithFormat:
-            @"共 %lu 台设备 · 当前在线 %lu 台\n已选 %lu 台（免提 %lu · 听筒 %lu），连接后来电接通自动切换。",
+        self.footerSummary = [NSString stringWithFormat:
+            @"共 %lu 台 · 在线 %lu 台 · 已选 %lu 台（免提 %lu / 听筒 %lu）。点设备或右侧 ⓘ 设置连接后的通话方式。",
             (unsigned long)self.devices.count, (unsigned long)online,
             (unsigned long)selected, (unsigned long)speaker, (unsigned long)earpiece];
     }
@@ -383,6 +327,14 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     return self.devices.count;
 }
 
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return self.devices.count > 0 ? @"我的设备" : nil;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return self.footerSummary;
+}
+
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     static NSString *idf = @"AxsBtCallSpeakerDeviceCell";
     AxsBtCallSpeakerDeviceCell *cell = [tableView dequeueReusableCellWithIdentifier:idf];
@@ -391,6 +343,10 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     }
     AxsBtCallSpeakerDeviceInfo *d = self.devices[indexPath.row];
     [cell axs_configureWithDevice:d policy:self.policies[d.address]];
+    __weak typeof(self) weakSelf = self;
+    cell.onInfoTapped = ^{
+        [weakSelf axs_presentPolicySheetForDevice:d];
+    };
     return cell;
 }
 
@@ -398,7 +354,13 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (self.devices.count == 0) return;
     AxsBtCallSpeakerDeviceInfo *d = self.devices[indexPath.row];
+    [self axs_presentPolicySheetForDevice:d];
+}
 
+/// 统一的策略选择弹窗（点整行或右侧 ⓘ 都走这里）。
+- (void)axs_presentPolicySheetForDevice:(AxsBtCallSpeakerDeviceInfo *)d {
+    if (!d) return;
+    [AxsBtCallSpeakerUI axs_hapticLight];
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:d.name.length ? d.name : d.address
                                                                    message:@"该设备连接时，来电接通后的音频方式"
                                                             preferredStyle:UIAlertControllerStyleActionSheet];

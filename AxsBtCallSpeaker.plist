@@ -9,10 +9,12 @@
 			<string>com.apple.mobilephone</string>
 			<string>com.apple.springboard</string>
 			<string>com.apple.InCallService</string>
+			<string>com.tencent.xin</string>
 		</array>
 		<key>Executables</key>
 		<array>
 			<string>InCallService</string>
+			<string>WeChat</string>
 		</array>
 	</dict>
 </dict>
