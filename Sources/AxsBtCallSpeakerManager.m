@@ -3,6 +3,7 @@
 #import "AxsBtCallSpeakerPreferences.h"
 #import "AxsBtCallSpeakerBluetooth.h"
 #import "AxsBtCallSpeakerDeviceStore.h"
+#import "AxsBtCallSpeakerCallRoute.h"
 
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -21,9 +22,27 @@ static NSString *const kAxsTUCallCenterResetNotification = @"TUCallCenterResetCa
 
 static NSString *const kAxsLogFileName = @"BtCallSpeaker.log";
 
+// 面板打开“选择蓝牙设备”页时 post，让常驻 SpringBoard 立即刷新实时连接缓存。
+static NSString *const kAxsRefreshDevicesNotification = @"com.axs.btcallspeaker.refresh-devices";
+
 // 策略取值
 static NSString *const kAxsPolicySpeaker = @"speaker";
 static NSString *const kAxsPolicyEarpiece = @"earpiece";
+
+// Darwin 通知回调（跨进程）：面板请求刷新设备缓存。
+static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
+                                             void *observer,
+                                             CFStringRef name,
+                                             const void *object,
+                                             CFDictionaryRef userInfo) {
+    id mgr = (__bridge id)observer;
+    if (!mgr) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([mgr respondsToSelector:@selector(axs_onRefreshDevicesRequest)]) {
+            [mgr performSelector:@selector(axs_onRefreshDevicesRequest)];
+        }
+    });
+}
 
 @interface AxsBtCallSpeakerManager () <CXCallObserverDelegate>
 @property (nonatomic, strong) NSFileHandle *logHandle;
@@ -42,6 +61,7 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
 @property (nonatomic, strong) NSDate *lastShakeAt;
 @property (atomic, strong) NSDate *lastBluetoothSeenAt;
 @property (nonatomic, strong) NSDate *lastCacheRefreshAt;
+@property (nonatomic, strong) AxsBtCallSpeakerCallRoute *callRoute;
 @end
 
 @implementation AxsBtCallSpeakerManager
@@ -88,15 +108,23 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     return self;
 }
 
+- (AxsBtCallSpeakerCallRoute *)callRoute {
+    if (!_callRoute) _callRoute = [AxsBtCallSpeakerCallRoute shared];
+    return _callRoute;
+}
+
 - (void)axs_bootstrap {
     // 1) ctor 阶段只做安全的文件日志与进程信息记录，确保能判断 dylib 是否注入。
     [self axs_openLog];
     [self axs_log:@"================ 蓝牙通话免提 启动 ================"];
     [self axs_log:[NSString stringWithFormat:@"日志文件路径=%@", self.logPath ?: @"<所有候选路径均不可写>"]];
-    [self axs_log:[NSString stringWithFormat:@"进程=%@ PID=%d 可执行=%s",
+    [self axs_log:[NSString stringWithFormat:@"进程=%@ PID=%d 注入镜像=%s",
                   [NSProcessInfo processInfo].processName ?: @"?",
                   [NSProcessInfo processInfo].processIdentifier,
                   _dyld_get_image_name(0) ?: "?"]];
+    [self axs_log:[NSString stringWithFormat:@"主Bundle id=%@ 可执行=%@",
+                  [[NSBundle mainBundle] bundleIdentifier] ?: @"<无>",
+                  [[NSBundle mainBundle] executablePath] ?: @"<无>"]];
     [self axs_log:[NSString stringWithFormat:@"iOS=%@ 设备=%@ 沙盒Home=%@",
                   [UIDevice currentDevice].systemVersion ?: @"?",
                   [self axs_machineName], NSHomeDirectory()]];
@@ -128,6 +156,8 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     dispatch_async(self.workQueue, ^{
         [self axs_logRoute:@"启动时路由"];
         [self axs_logBluetoothDevices:@"启动时蓝牙"];
+        [self axs_log:[NSString stringWithFormat:@"TU 路由通道：TUCallCenter 可用=%d routeController=%d（非通话时为 nil 属正常）",
+                      self.callRoute.tuAvailable, self.callRoute.routeControllerReady]];
         // 常驻进程读取系统蓝牙历史并写缓存，供设置面板在读不到系统组容器时兜底。
         [self axs_refreshDeviceCache];
     });
@@ -270,11 +300,29 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     // 这里据此实时同步摇一摇开关，用户在面板切换后无需重启电话 App。
     [nc addObserver:self selector:@selector(axs_onPreferencesChanged:)
                name:AxsBtCallSpeakerPreferencesChanged object:nil];
+
+    // 面板请求刷新设备缓存（Darwin 跨进程）。
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                    (__bridge const void *)self,
+                                    axs_refreshDevicesDarwinCallback,
+                                    (__bridge CFStringRef)kAxsRefreshDevicesNotification,
+                                    NULL,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
 }
 
 - (void)axs_onPreferencesChanged:(NSNotification *)note {
     [self axs_log:@"收到偏好变更通知，同步摇一摇检测状态。"];
     [self axs_updateMotion];
+}
+
+- (void)axs_onRefreshDevicesRequest {
+    // 面板打开设备页时触发；1.5 秒节流，避免反复刷新。
+    NSDate *now = [NSDate date];
+    if (self.lastCacheRefreshAt && [now timeIntervalSinceDate:self.lastCacheRefreshAt] < 1.5) return;
+    self.lastCacheRefreshAt = now;
+    dispatch_async(self.workQueue, ^{
+        [self axs_refreshDeviceCache];
+    });
 }
 
 - (void)axs_installCallObserver {
@@ -356,13 +404,12 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     [self axs_log:[NSString stringWithFormat:@"AVAudioSession 路由变化 reason=%lu", (unsigned long)reason]];
     dispatch_async(self.workQueue, ^{
         [self axs_logRoute:@"路由变化后"];
-        // 蓝牙连接/断开时刷新一次设备缓存（3 秒节流），让面板能读到最新连接状态。
-        if ([self axs_isBluetoothConnectedViaAudioSession]) {
-            NSDate *now = [NSDate date];
-            if (!self.lastCacheRefreshAt || [now timeIntervalSinceDate:self.lastCacheRefreshAt] > 3.0) {
-                self.lastCacheRefreshAt = now;
-                [self axs_refreshDeviceCache];
-            }
+        // 蓝牙连接/断开都会触发路由变化；无论当前是否检测到蓝牙端口都刷新缓存（3 秒节流），
+        // 这样断开时也能把 connected 校正为 NO，避免面板残留“已连接”。
+        NSDate *now = [NSDate date];
+        if (!self.lastCacheRefreshAt || [now timeIntervalSinceDate:self.lastCacheRefreshAt] > 3.0) {
+            self.lastCacheRefreshAt = now;
+            [self axs_refreshDeviceCache];
         }
     });
     if (self.callActive && self.targetPolicy.length) {
@@ -539,13 +586,55 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
             NSString *addr = d[kAxsBtcsDeviceAddress];
             if (![addr isKindOfClass:[NSString class]] || addr.length == 0 || [seen containsObject:addr]) continue;
             [seen addObject:addr];
-            [devices addObject:d];
+            // 复制为可变字典，便于下面按实时状态校正 connected。
+            [devices addObject:[d mutableCopy]];
+        }
+
+        // —— 实时连接状态校正（关键）——
+        // plist 里的 Connected 是历史残留，不能直接信任。实时来源：
+        //  ① AVAudioSession 当前蓝牙端口名（SpringBoard 常驻，A2DP/HFP 都能可靠拿到）；
+        //  ② TU routeController.routes 里的蓝牙路由名（通话中）；
+        //  ③ BluetoothManager.connectedDevices 的地址（部分进程返回空，作为补充）。
+        NSMutableSet<NSString *> *liveNames = [NSMutableSet set];
+        for (NSString *n in [self axs_currentBluetoothPortNames]) {
+            if ([n isKindOfClass:[NSString class]] && n.length) [liveNames addObject:n];
+        }
+        for (NSString *n in self.callRoute.liveBluetoothRouteNames) {
+            if ([n isKindOfClass:[NSString class]] && n.length) [liveNames addObject:n];
+        }
+        NSMutableSet<NSString *> *liveAddresses = [NSMutableSet set];
+        for (AxsBtCallSpeakerBluetoothDevice *d in [AxsBtCallSpeakerBluetooth axs_connectedDevices]) {
+            if (d.address.length) [liveAddresses addObject:d.address];
+        }
+
+        NSUInteger liveCount = 0;
+        for (NSMutableDictionary *item in devices) {
+            if (![item isKindOfClass:[NSMutableDictionary class]]) continue;
+            NSString *addr = item[kAxsBtcsDeviceAddress];
+            BOOL live = addr.length > 0 && [liveAddresses containsObject:addr];
+            if (!live) {
+                NSString *name = item[kAxsBtcsDeviceName];
+                NSString *defaultName = item[kAxsBtcsDeviceDefaultName];
+                for (NSString *liveName in liveNames) {
+                    if (([name isKindOfClass:[NSString class]] && name.length &&
+                         axs_btcs_deviceNameMatches(name, liveName)) ||
+                        ([defaultName isKindOfClass:[NSString class]] && defaultName.length &&
+                         axs_btcs_deviceNameMatches(defaultName, liveName))) {
+                        live = YES;
+                        break;
+                    }
+                }
+            }
+            item[kAxsBtcsDeviceConnected] = @(live);
+            if (live) liveCount++;
         }
 
         NSError *error = nil;
         BOOL ok = axs_btcs_writeDeviceCache(devices, &error);
-        [self axs_log:[NSString stringWithFormat:@"设备缓存已刷新：%lu 台，写入=%d%@",
-                       (unsigned long)devices.count, ok,
+        [self axs_log:[NSString stringWithFormat:@"设备缓存已刷新：%lu 台（实时连接 %lu），实时蓝牙端口=[%@]，写入=%d%@",
+                       (unsigned long)devices.count, (unsigned long)liveCount,
+                       liveNames.count ? [[liveNames allObjects] componentsJoinedByString:@", "] : @"空",
+                       ok,
                        ok ? @"" : [NSString stringWithFormat:@" err=%@", error.localizedDescription ?: @""]]];
     } @catch (NSException *e) {
         [self axs_log:[NSString stringWithFormat:@"刷新设备缓存异常: %@", e]];
@@ -626,6 +715,12 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
         });
     }
     [self axs_startRouteGuard];
+
+    // 通话路由控制器通常在接通后才就绪，延迟打印一次完整路由表，便于真机确认 TU 通道。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self axs_log:[NSString stringWithFormat:@"TU 通话路由诊断：\n%@", [self.callRoute diagnosticDescription]]];
+    });
 }
 
 - (void)axs_handleCallEndedWithSource:(NSString *)source {
@@ -686,42 +781,84 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
 }
 
 - (void)axs_forceSpeaker {
+    // 1) 先把本进程音频会话配置到通话模式（辅助，让系统进入 VoiceChat 路由上下文）。
     [self axs_configureSessionForSpeaker];
-    AVAudioSession *session = [AVAudioSession sharedInstance];
-    NSError *err = nil;
-    BOOL ok = [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&err];
-    if (err) [self axs_log:[NSString stringWithFormat:@"[扬声器] override 失败: %@", err]];
-    else [self axs_log:@"[扬声器] overrideOutputAudioPort(Speaker) 调用成功。"];
+
+    // 2) 主通道：TUCallCenter.routeController.pickRoute(speakerRoute)，
+    //    经 XPC 让 callservicesd 真正切换通话路由（SpringBoard 进程同样有效，NiceCaller 同款）。
+    NSString *tuMessage = nil;
+    [self.callRoute pickSpeakerWithMessage:&tuMessage];
+    if (tuMessage.length) [self axs_log:[NSString stringWithFormat:@"[扬声器] %@", tuMessage]];
     self.lastOverrideAt = [NSDate date];
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+    // 3) 延迟验证：优先看 TU pickedRoute，其次看 AVAudioSession 输出。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        [self axs_logRoute:@"[扬声器] override 后验证"];
-        if (![self axs_isSpeakerOutputActive]) {
-            [self axs_log:@"[扬声器] 公开 API 未生效，启用 UI 按钮兜底。"];
+        BOOL tuPicked = [self.callRoute isSpeakerPicked];
+        BOOL avSpeaker = [self axs_isSpeakerOutputActive];
+        [self axs_logRoute:@"[扬声器] 切换后验证"];
+        [self axs_log:[NSString stringWithFormat:@"[扬声器] TU picked=%d AVAudioSession扬声器=%d",
+                      tuPicked, avSpeaker]];
+        if (tuPicked || avSpeaker) return; // 已生效，路由守护会持续确认
+
+        if (![self.callRoute tuAvailable]) {
+            // TU 类在该进程完全不可用（极端注入进程）：才用旧的进程内 override + UI 兜底。
+            [self axs_log:@"[扬声器] TUCallCenter 不可用，回退 AVAudioSession override + UI 兜底。"];
+            [self axs_forceSpeakerViaAVSession];
             [self axs_forceSpeakerViaUIButton];
+        } else if (![self.callRoute routeControllerReady]) {
+            // TU 通道在，但路由控制器要等通话建立后才就绪；交给守护在就绪后重试，不刷 UI。
+            [self axs_log:@"[扬声器] routeController 尚未就绪，等待路由守护在通话路由就绪后重试。"];
+        } else {
+            [self axs_log:@"[扬声器] pickRoute 已调用但尚未确认，交由路由守护重试。"];
         }
     });
 }
 
 - (void)axs_forceEarpiece {
     [self axs_configureSessionForEarpiece];
-    AVAudioSession *session = [AVAudioSession sharedInstance];
-    NSError *err = nil;
-    // None = 清除扬声器覆盖，回到 category 默认路由（options 不含蓝牙 => 听筒）。
-    BOOL ok = [session overrideOutputAudioPort:AVAudioSessionPortOverrideNone error:&err];
-    if (err) [self axs_log:[NSString stringWithFormat:@"[听筒] overrideNone 失败: %@", err]];
-    else [self axs_log:@"[听筒] overrideOutputAudioPort(None) 调用成功。"];
+
+    NSString *tuMessage = nil;
+    [self.callRoute pickReceiverWithMessage:&tuMessage];
+    if (tuMessage.length) [self axs_log:[NSString stringWithFormat:@"[听筒] %@", tuMessage]];
     self.lastOverrideAt = [NSDate date];
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        [self axs_logRoute:@"[听筒] override 后验证"];
-        if (![self axs_isReceiverOutputActive]) {
-            [self axs_log:@"[听筒] 公开 API 未落到听筒，启用 UI 兜底（关闭扬声器/选听筒）。"];
+        BOOL tuPicked = [self.callRoute isReceiverPicked];
+        BOOL avReceiver = [self axs_isReceiverOutputActive];
+        [self axs_logRoute:@"[听筒] 切换后验证"];
+        [self axs_log:[NSString stringWithFormat:@"[听筒] TU picked=%d AVAudioSession听筒=%d",
+                      tuPicked, avReceiver]];
+        if (tuPicked || avReceiver) return;
+
+        if (![self.callRoute tuAvailable]) {
+            [self axs_log:@"[听筒] TUCallCenter 不可用，回退 AVAudioSession override + UI 兜底。"];
+            [self axs_forceEarpieceViaAVSession];
             [self axs_forceEarpieceViaUIButton];
+        } else if (![self.callRoute routeControllerReady]) {
+            [self axs_log:@"[听筒] routeController 尚未就绪，等待路由守护在通话路由就绪后重试。"];
+        } else {
+            [self axs_log:@"[听筒] pickRoute 已调用但尚未确认，交由路由守护重试。"];
         }
     });
+}
+
+/// 旧的进程内 AVAudioSession override（仅在 TU 通道不可用时兜底；SpringBoard 对通话路由通常无效）。
+- (void)axs_forceSpeakerViaAVSession {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSError *err = nil;
+    [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&err];
+    if (err) [self axs_log:[NSString stringWithFormat:@"[扬声器] override 失败: %@", err]];
+    else [self axs_log:@"[扬声器] overrideOutputAudioPort(Speaker) 调用成功（进程内，可能不影响通话路由）。"];
+}
+
+- (void)axs_forceEarpieceViaAVSession {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSError *err = nil;
+    [session overrideOutputAudioPort:AVAudioSessionPortOverrideNone error:&err];
+    if (err) [self axs_log:[NSString stringWithFormat:@"[听筒] overrideNone 失败: %@", err]];
+    else [self axs_log:@"[听筒] overrideOutputAudioPort(None) 调用成功（进程内，可能不影响通话路由）。"];
 }
 
 - (BOOL)axs_isSpeakerOutputActive {
@@ -777,9 +914,12 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     }
     if (self.lastOverrideAt && [[NSDate date] timeIntervalSinceDate:self.lastOverrideAt] < 1.0) return;
 
-    BOOL satisfied = [self.targetPolicy isEqualToString:kAxsPolicySpeaker]
-                         ? [self axs_isSpeakerOutputActive]
-                         : [self axs_isReceiverOutputActive];
+    BOOL wantSpeaker = [self.targetPolicy isEqualToString:kAxsPolicySpeaker];
+    BOOL tuReady = [self.callRoute routeControllerReady];
+    // TU 通道就绪时以 pickedRoute 为准（通话路由真实状态）；否则回退 AVAudioSession 输出判断。
+    BOOL satisfied = tuReady
+        ? (wantSpeaker ? [self.callRoute isSpeakerPicked] : [self.callRoute isReceiverPicked])
+        : (wantSpeaker ? [self axs_isSpeakerOutputActive] : [self axs_isReceiverOutputActive]);
     if (satisfied) return;
 
     // 仅当蓝牙仍连接时才需要对抗拉回；若蓝牙已断开，系统默认路由本身即合理。
@@ -788,15 +928,11 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     if (!bt) return;
 
     self.routeGuardCount++;
-    [self axs_log:[NSString stringWithFormat:@"守护：输出偏离目标(%@)（第 %ld 次），重新应用。",
-                  self.targetPolicy, (long)self.routeGuardCount]];
-    if ([self.targetPolicy isEqualToString:kAxsPolicySpeaker]) {
-        [self axs_forceSpeaker];
-        [self axs_forceSpeakerViaUIButton];
-    } else {
-        [self axs_forceEarpiece];
-        [self axs_forceEarpieceViaUIButton];
-    }
+    [self axs_log:[NSString stringWithFormat:@"守护：输出偏离目标(%@)（第 %ld 次，TU=%d），重新应用。",
+                  self.targetPolicy, (long)self.routeGuardCount, tuReady]];
+    // force 方法内部优先走 TU pick，并在 TU 不可用时自行回退 override/UI，这里不再重复调 UI。
+    if (wantSpeaker) [self axs_forceSpeaker];
+    else [self axs_forceEarpiece];
 }
 
 #pragma mark - 摇一摇切换免提（CoreMotion，无需授权）
@@ -862,8 +998,10 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
     self.lastShakeAt = now;
 
     [self axs_log:[NSString stringWithFormat:@"检测到摇一摇（%@ magnitude=%.2f），切换扬声器/听筒。", source, magnitude]];
-    // 当前是扬声器则切听筒，否则切扬声器。
-    BOOL currentlySpeaker = [self axs_isSpeakerOutputActive];
+    // 当前是扬声器则切听筒，否则切扬声器；优先用 TU pickedRoute 判断通话路由真实状态。
+    BOOL currentlySpeaker = [self.callRoute routeControllerReady]
+        ? [self.callRoute isSpeakerPicked]
+        : [self axs_isSpeakerOutputActive];
     NSString *next = currentlySpeaker ? kAxsPolicyEarpiece : kAxsPolicySpeaker;
     self.targetPolicy = next;
     if ([next isEqualToString:kAxsPolicySpeaker]) [self axs_forceSpeaker];

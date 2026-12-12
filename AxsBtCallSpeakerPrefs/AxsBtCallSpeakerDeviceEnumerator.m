@@ -208,6 +208,58 @@ static void axs_btcs_prefsLog(NSString *message) {
     return all;
 }
 
+#pragma mark - 面板侧实时音频端口（AVAudioSession 动态调用，不链接 AVFoundation）
+
+/// Preferences 进程直接读当前音频路由里的蓝牙端口名；读不到时返回空数组（不影响主流程）。
++ (NSArray<NSString *> *)axs_liveBluetoothPortNames {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        static const char *kPaths[] = {
+            "/System/Library/Frameworks/AVFAudio.framework/AVFAudio",
+            "/System/Library/Frameworks/AVFoundation.framework/AVFoundation",
+        };
+        for (NSUInteger i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); i++) {
+            if (dlopen(kPaths[i], RTLD_NOW | RTLD_GLOBAL)) break;
+        }
+    });
+
+    Class sessionCls = NSClassFromString(@"AVAudioSession");
+    if (!sessionCls || ![sessionCls respondsToSelector:@selector(sharedInstance)]) return @[];
+    id session = ((id (*)(id, SEL))objc_msgSend)(sessionCls, @selector(sharedInstance));
+    if (!session) return @[];
+
+    NSMutableArray *ports = [NSMutableArray array];
+    @try {
+        id route = ((id (*)(id, SEL))objc_msgSend)(session, @selector(currentRoute));
+        if ([route respondsToSelector:@selector(outputs)]) {
+            id outputs = ((id (*)(id, SEL))objc_msgSend)(route, @selector(outputs));
+            if ([outputs isKindOfClass:[NSArray class]]) [ports addObjectsFromArray:outputs];
+        }
+        if ([route respondsToSelector:@selector(inputs)]) {
+            id inputs = ((id (*)(id, SEL))objc_msgSend)(route, @selector(inputs));
+            if ([inputs isKindOfClass:[NSArray class]]) [ports addObjectsFromArray:inputs];
+        }
+    } @catch (__unused NSException *e) {
+        return @[];
+    }
+
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (id port in ports) {
+        @try {
+            if (![port respondsToSelector:@selector(portType)] ||
+                ![port respondsToSelector:@selector(portName)]) continue;
+            NSString *type = ((NSString * (*)(id, SEL))objc_msgSend)(port, @selector(portType));
+            NSString *name = ((NSString * (*)(id, SEL))objc_msgSend)(port, @selector(portName));
+            if (![type isKindOfClass:[NSString class]] || ![type containsString:@"Bluetooth"]) continue;
+            if ([name isKindOfClass:[NSString class]] && name.length &&
+                ![names containsObject:name]) {
+                [names addObject:name];
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    return names;
+}
+
 #pragma mark - 统一枚举（三来源合并）
 
 + (NSArray<AxsBtCallSpeakerDeviceInfo *> *)axs_enumerateDevices {
@@ -239,26 +291,61 @@ static void axs_btcs_prefsLog(NSString *message) {
 
     NSArray<NSDictionary *> *merged = axs_btcs_mergeDeviceSources(sources);
 
-    NSMutableArray<AxsBtCallSpeakerDeviceInfo *> *result = [NSMutableArray array];
-    for (NSDictionary *d in merged) {
-        AxsBtCallSpeakerDeviceInfo *info = [[AxsBtCallSpeakerDeviceInfo alloc] init];
-        info.address = d[kAxsBtcsDeviceAddress] ?: @"";
-        info.name = d[kAxsBtcsDeviceName] ?: @"";
-        info.defaultName = d[kAxsBtcsDeviceDefaultName] ?: @"";
-        info.connected = [d[kAxsBtcsDeviceConnected] boolValue];
-        info.paired = [d[kAxsBtcsDevicePaired] boolValue];
-        info.audioDevice = [d[@"audioDevice"] boolValue];
-        info.source = d[kAxsBtcsDeviceSource] ?: @"";
-        if (info.address.length) [result addObject:info];
+    // 面板进程直接读当前音频路由，作为连接状态的实时补充。只做“命中即置已连”，不做降级：
+    // 最终状态以常驻 SpringBoard 校正后写入的 tweak 缓存为准（面板进程可能读不到路由）。
+    NSArray<NSString *> *livePortNames = [self axs_liveBluetoothPortNames];
+    [diag addObject:[NSString stringWithFormat:@"面板实时蓝牙端口=[%@]",
+                     livePortNames.count ? [livePortNames componentsJoinedByString:@", "] : @"空"]];
+
+    // tweak 缓存更新时间，便于判断常驻进程是否及时刷新。
+    NSDictionary *cacheRoot = [NSDictionary dictionaryWithContentsOfFile:cachePath];
+    if ([cacheRoot isKindOfClass:[NSDictionary class]]) {
+        id updatedAt = cacheRoot[@"updatedAt"];
+        [diag addObject:[NSString stringWithFormat:@"tweak缓存 updatedAt=%@",
+                         [updatedAt isKindOfClass:[NSDate class]] ? updatedAt : @"无"]];
     }
 
+    NSMutableArray<AxsBtCallSpeakerDeviceInfo *> *result = [NSMutableArray array];
     NSMutableArray<NSString *> *summary = [NSMutableArray array];
-    for (AxsBtCallSpeakerDeviceInfo *info in result) {
-        [summary addObject:[NSString stringWithFormat:@"%@(%@/%@%@)",
+    for (NSDictionary *raw in merged) {
+        NSMutableDictionary *d = [raw mutableCopy];
+        NSString *addr = d[kAxsBtcsDeviceAddress];
+        if (![addr isKindOfClass:[NSString class]] || addr.length == 0) continue;
+
+        BOOL connected = [d[kAxsBtcsDeviceConnected] boolValue];
+        if (!connected && livePortNames.count) {
+            NSString *name = d[kAxsBtcsDeviceName];
+            NSString *defaultName = d[kAxsBtcsDeviceDefaultName];
+            for (NSString *portName in livePortNames) {
+                if (([name isKindOfClass:[NSString class]] && name.length &&
+                     axs_btcs_deviceNameMatches(name, portName)) ||
+                    ([defaultName isKindOfClass:[NSString class]] && defaultName.length &&
+                     axs_btcs_deviceNameMatches(defaultName, portName))) {
+                    connected = YES;
+                    break;
+                }
+            }
+            if (connected) d[kAxsBtcsDeviceConnected] = @YES;
+        }
+
+        AxsBtCallSpeakerDeviceInfo *info = [[AxsBtCallSpeakerDeviceInfo alloc] init];
+        info.address = addr;
+        info.name = [d[kAxsBtcsDeviceName] isKindOfClass:[NSString class]] ? d[kAxsBtcsDeviceName] : @"";
+        info.defaultName = [d[kAxsBtcsDeviceDefaultName] isKindOfClass:[NSString class]] ? d[kAxsBtcsDeviceDefaultName] : @"";
+        info.connected = connected;
+        info.paired = [d[kAxsBtcsDevicePaired] boolValue];
+        info.audioDevice = [d[@"audioDevice"] boolValue];
+        info.source = [d[kAxsBtcsDeviceSource] isKindOfClass:[NSString class]] ? d[kAxsBtcsDeviceSource] : @"";
+        [result addObject:info];
+
+        // plist 历史 Connected 原始值仅用于诊断，帮助确认“误显示已连接”是否来自历史残留。
+        BOOL plistConnected = [d[kAxsBtcsDevicePlistConnected] boolValue];
+        [summary addObject:[NSString stringWithFormat:@"%@(%@/%@%@%@)",
                             info.name.length ? info.name : @"?",
                             axs_btcallspeaker_formatAddress(info.address),
                             info.connected ? @"已连" : @"未连",
-                            info.source.length ? [NSString stringWithFormat:@"/%@", info.source] : @""]];
+                            info.source.length ? [NSString stringWithFormat:@"/%@", info.source] : @"",
+                            plistConnected ? @"/plist历史Connected=1" : @""]];
     }
     [diag addObject:[NSString stringWithFormat:@"最终合并 %lu 台：%@",
                      (unsigned long)result.count,

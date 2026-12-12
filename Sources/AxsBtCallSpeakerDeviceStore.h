@@ -25,6 +25,7 @@ static NSString *const kAxsBtcsDeviceName = @"name";
 static NSString *const kAxsBtcsDeviceDefaultName = @"defaultName";
 static NSString *const kAxsBtcsDevicePaired = @"paired";
 static NSString *const kAxsBtcsDeviceConnected = @"connected";
+static NSString *const kAxsBtcsDevicePlistConnected = @"plistConnected"; // 仅诊断：plist 里 Connected 字段的历史原始值
 static NSString *const kAxsBtcsDeviceSource = @"source";
 
 /// tweak 侧写给面板兜底读取的设备缓存（/var/mobile/Library 下双方均可读写）。
@@ -160,9 +161,15 @@ static inline void axs_btcs_collectDevices(id obj,
                     if ([pv isKindOfClass:[NSNumber class]]) { paired = [pv boolValue]; break; }
                 }
                 dev[kAxsBtcsDevicePaired] = @(paired);
-                dev[kAxsBtcsDeviceConnected] = @(axs_btcs_firstBool(dict, @[
+                // 关键：plist 里的 Connected 是“上次断开时”写入的历史残留，不代表当前实时连接，
+                // 直接信任会让早已断开的设备一直显示“已连接”。这里把原始值另存供诊断，
+                // 最终 connected 一律先置 NO，由 AVAudioSession 端口名 / BluetoothManager /
+                // TU 通话路由等实时来源在合并/缓存阶段校正。
+                BOOL plistConnected = axs_btcs_firstBool(dict, @[
                     @"Connected", @"IsConnected", @"connected", @"isConnected"
-                ]));
+                ]);
+                dev[kAxsBtcsDeviceConnected] = @NO;
+                dev[kAxsBtcsDevicePlistConnected] = @(plistConnected);
                 dev[kAxsBtcsDeviceSource] = source;
                 [out addObject:dev];
             }
@@ -294,9 +301,13 @@ static inline NSArray<NSDictionary *> *axs_btcs_mergeDeviceSources(NSArray<NSArr
                 if ([d[kAxsBtcsDeviceDefaultName] isKindOfClass:[NSString class]])
                     m[kAxsBtcsDeviceDefaultName] = d[kAxsBtcsDeviceDefaultName];
             }
-            // 状态取或。
+            // 状态取或（仅实时来源 BM/缓存会置 YES；plist 来源的 connected 已强制为 NO）。
             if ([d[kAxsBtcsDevicePaired] boolValue]) m[kAxsBtcsDevicePaired] = @YES;
             if ([d[kAxsBtcsDeviceConnected] boolValue]) m[kAxsBtcsDeviceConnected] = @YES;
+            // plist 历史 Connected 原始值仅用于诊断，合并时保留。
+            if (!m[kAxsBtcsDevicePlistConnected] && d[kAxsBtcsDevicePlistConnected]) {
+                m[kAxsBtcsDevicePlistConnected] = d[kAxsBtcsDevicePlistConnected];
+            }
             // 来源去重拼接。
             NSString *src = d[kAxsBtcsDeviceSource];
             if ([src isKindOfClass:[NSString class]] && src.length) {

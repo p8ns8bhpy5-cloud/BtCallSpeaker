@@ -1,0 +1,53 @@
+#pragma once
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// 通话音频路由控制器（TUCallCenter.routeController / TURouteController）的运行时封装。
+///
+/// 为什么需要它（v1.2.0 关键修复）：
+/// 在 SpringBoard 等非通话 UI 进程里，AVAudioSession 的 overrideOutputAudioPort: 只改本进程
+/// 自己的音频会话，对系统蜂窝通话无效（真机日志：调用返回成功，但 outputs 始终是
+/// BluetoothHFP/Receiver，路由纹丝不动，UI 兜底在 SpringBoard 也找不到通话按钮）。
+/// 而 TUCallCenter 持有的 TURouteController 通过 XPC 与 callservicesd 通信，
+/// pickRoute: 会让系统真正切换通话音频路由（扬声器 / 听筒 / 蓝牙），这也是系统通话界面与
+/// NiceCaller 等插件使用的同一通道；NiceCaller 主 dylib 注入 SpringBoard 时正是用
+/// `TUCallCenter.sharedInstance.routeController.speakerRoute -> pickRoute:` 完成免提。
+///
+/// 本类全部通过 NSClassFromString + objc_msgSend 动态调用，不链接 TelephonyUtilities，
+/// 符合 NathanLR + ElleKit 零强链约束。所有方法均做 nil 保护，可在任意被注入进程安全调用。
+@interface AxsBtCallSpeakerCallRoute : NSObject
+
++ (instancetype)shared;
+
+/// TUCallCenter 类与 sharedInstance 是否可用（框架已加载或可 dlopen）。
+@property (nonatomic, readonly) BOOL tuAvailable;
+
+/// TUCallCenter.routeController 是否非空（通话路由控制器通常在通话建立后才就绪）。
+- (BOOL)routeControllerReady;
+
+/// 当前是否存在音频/视频通话（currentAudioAndVideoCallCount > 0，兜底 currentCallCount）。
+- (BOOL)hasActiveCall;
+
+/// 切换到手机内置扬声器（免提）。
+/// @param message 可选输出参数，返回本次操作的人类可读诊断（含路由列表/切换前后状态）。
+/// @return 是否成功发起 pickRoute:（不代表系统已完成切换，需稍后用 isSpeakerPicked 验证）。
+- (BOOL)pickSpeakerWithMessage:(NSString * _Nullable * _Nullable)message;
+
+/// 切换到手机内置听筒。
+- (BOOL)pickReceiverWithMessage:(NSString * _Nullable * _Nullable)message;
+
+/// 当前 pickedRoute 是否为内置扬声器 / 听筒（用于切换后验证与摇一摇判断）。
+- (BOOL)isSpeakerPicked;
+- (BOOL)isReceiverPicked;
+
+/// 当前路由控制器中所有“蓝牙”路由的名称（通话中用于实时校正设备连接状态）。
+- (NSArray<NSString *> *)liveBluetoothRouteNames;
+
+/// 路由控制器与全部可用路由的诊断描述（多行），供日志输出。
+- (NSString *)diagnosticDescription;
+
+@end
+
+NS_ASSUME_NONNULL_END

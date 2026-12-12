@@ -10,6 +10,7 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
 @property (nonatomic, strong) NSArray<AxsBtCallSpeakerDeviceInfo *> *devices;
 @property (nonatomic, strong) NSDictionary<NSString *, NSString *> *policies;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *names;
+@property (nonatomic, strong) NSDate *lastRefreshPostAt;
 @end
 
 @implementation AxsBtCallSpeakerDeviceListController
@@ -40,12 +41,34 @@ static NSString *const kAxsPolicyEarpiece = @"earpiece";
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    [self axs_reload];
+    // 进入页面：通知常驻 SpringBoard 立即刷新实时连接缓存，并在其写回后二次读取。
+    [self axs_refreshFromUser:NO];
 }
 
 - (void)axs_refresh {
+    [self axs_refreshFromUser:YES];
+}
+
+/// 通知常驻进程刷新设备缓存并重新加载列表；userInitiated=YES 时绕过节流（手动点刷新）。
+- (void)axs_refreshFromUser:(BOOL)userInitiated {
+    NSDate *now = [NSDate date];
+    if (userInitiated || !self.lastRefreshPostAt ||
+        [now timeIntervalSinceDate:self.lastRefreshPostAt] > 2.0) {
+        self.lastRefreshPostAt = now;
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                               (__bridge CFStringRef)@"com.axs.btcallspeaker.refresh-devices",
+                                               NULL, NULL, YES);
+    }
+
     [self axs_reload];
     [self.tableView reloadData];
+
+    // SpringBoard 收到 Darwin 通知后异步刷新并写缓存，延迟 0.8s 再读一次拿到最新连接状态。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self axs_reload];
+        [self.tableView reloadData];
+    });
 }
 
 - (void)axs_reload {
