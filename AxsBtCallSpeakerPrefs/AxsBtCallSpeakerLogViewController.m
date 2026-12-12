@@ -164,8 +164,9 @@
             }
             self.textView.attributedText = [self axs_attributedLog:combined];
             NSUInteger lines = [combined componentsSeparatedByString:@"\n"].count;
-            self.statsLabel.text = [NSString stringWithFormat:@"%lu 个文件 · %lu 行%@",
+            self.statsLabel.text = [NSString stringWithFormat:@"%lu 文件 · %lu 行 · %lu 字符%@",
                                     (unsigned long)fileCount, (unsigned long)lines,
+                                    (unsigned long)totalBytes,
                                     truncated ? @" · 已截断" : @""];
             if (self.autoScroll) {
                 [self.textView scrollRangeToVisible:NSMakeRange(self.textView.text.length, 0)];
