@@ -1,0 +1,9 @@
+Package: com.axs.btcallspeaker
+Name: 蓝牙通话免提
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: 连接蓝牙音频设备时，接听系统蜂窝电话自动切换到手机扬声器免提
+Maintainer: Axs
+Author: Axs
+Section: Axs-Tweaks
+Depends: mobilesubstrate (>= 0.9.5000)
