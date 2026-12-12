@@ -30,6 +30,7 @@ static NSString *const kAxsLogFileName = @"BtCallSpeaker.log";
 @property (nonatomic, assign) NSInteger routeGuardCount;
 @property (nonatomic, strong) NSTimer *routeGuardTimer;
 @property (nonatomic, strong) NSDate *lastOverrideAt;
+@property (atomic, strong) NSDate *lastBluetoothSeenAt; // 最近一次检测到蓝牙音频设备的时间
 @end
 
 @implementation AxsBtCallSpeakerManager
@@ -57,6 +58,7 @@ static NSString *const kAxsLogFileName = @"BtCallSpeaker.log";
 - (void)axs_bootstrap {
     [self axs_openLog];
     [self axs_log:@"================ 蓝牙通话免提 启动 ================"];
+    [self axs_log:[NSString stringWithFormat:@"日志文件路径=%@", self.logPath ?: @"<无法创建，将尝试兜底>"]];
     [self axs_log:[NSString stringWithFormat:@"进程=%@  iOS=%@  设备=%@  可执行=%s",
                   [NSProcessInfo processInfo].processName ?: @"?",
                   [UIDevice currentDevice].systemVersion ?: @"?",
@@ -255,26 +257,49 @@ static NSString *const kAxsLogFileName = @"BtCallSpeaker.log";
 
 #pragma mark - 蓝牙检测
 
-/// 当前音频路由中是否存在蓝牙输出端口（HFP 通话 / A2DP 音乐 / BLE）。
-- (BOOL)axs_isBluetoothRouteActive {
+/// 判定一个端口类型是否为蓝牙音频端口（HFP 通话 / A2DP 音乐 / BLE）。
+- (BOOL)axs_isBluetoothPortType:(NSString *)type {
+    if (!type.length) return NO;
+    return [type isEqualToString:AVAudioSessionPortBluetoothHFP] ||
+           [type isEqualToString:AVAudioSessionPortBluetoothA2DP] ||
+           [type isEqualToString:AVAudioSessionPortBluetoothLE];
+}
+
+/// 读取 availableOutputs（该属性在部分 SDK 头文件未声明，用 KVC 运行时安全访问）。
+- (NSArray<AVAudioSessionPortDescription *> *)axs_availableOutputs {
+    @try {
+        id value = [[AVAudioSession sharedInstance] valueForKey:@"availableOutputs"];
+        if ([value isKindOfClass:[NSArray class]]) return value;
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+/// 当前是否有蓝牙音频设备连接：综合“当前输出路由 / 可用输出 / 可用输入”三处，
+/// 覆盖通话中走 HFP、纯音箱 A2DP 未占通话路由、以及路由尚未切换的时序。
+- (BOOL)axs_isBluetoothConnected {
     AVAudioSession *session = [AVAudioSession sharedInstance];
-    NSArray<AVAudioSessionPortDescription *> *outputs = session.currentRoute.outputs;
-    for (AVAudioSessionPortDescription *port in outputs) {
-        NSString *type = port.portType;
-        if ([type isEqualToString:AVAudioSessionPortBluetoothHFP] ||
-            [type isEqualToString:AVAudioSessionPortBluetoothA2DP] ||
-            [type isEqualToString:AVAudioSessionPortBluetoothLE]) {
+    NSMutableArray<AVAudioSessionPortDescription *> *ports = [NSMutableArray array];
+    [ports addObjectsFromArray:session.currentRoute.outputs];
+    [ports addObjectsFromArray:session.currentRoute.inputs];
+    [ports addObjectsFromArray:session.availableInputs];
+    NSArray *availOut = [self axs_availableOutputs];
+    if (availOut) [ports addObjectsFromArray:availOut];
+
+    for (AVAudioSessionPortDescription *port in ports) {
+        if ([port isKindOfClass:[AVAudioSessionPortDescription class]] &&
+            [self axs_isBluetoothPortType:port.portType]) {
+            self.lastBluetoothSeenAt = [NSDate date];
             return YES;
         }
     }
-    // 通话刚接通、路由尚未切换时，蓝牙 HFP 输入（麦克风）也可能先出现。
-    for (AVAudioSessionPortDescription *port in session.availableInputs) {
-        NSString *type = port.portType;
-        if ([type isEqualToString:AVAudioSessionPortBluetoothHFP] ||
-            [type isEqualToString:AVAudioSessionPortBluetoothLE]) {
-            return YES;
-        }
-    }
+    return NO;
+}
+
+/// 接通瞬间的判定：当前已连接，或最近 60 秒内检测到过蓝牙（覆盖路由建立延迟）。
+- (BOOL)axs_isBluetoothRecentlyConnected {
+    if ([self axs_isBluetoothConnected]) return YES;
+    NSDate *last = self.lastBluetoothSeenAt;
+    if (last && [[NSDate date] timeIntervalSinceDate:last] <= 60.0) return YES;
     return NO;
 }
 
@@ -294,7 +319,7 @@ static NSString *const kAxsLogFileName = @"BtCallSpeaker.log";
 
 - (void)axs_logRoute:(NSString *)tag {
     [self axs_log:[NSString stringWithFormat:@"%@：%@ 蓝牙=%d",
-                  tag, [self axs_routeDescription], [self axs_isBluetoothRouteActive]]];
+                  tag, [self axs_routeDescription], [self axs_isBluetoothConnected]]];
 }
 
 #pragma mark - 通话接通 / 结束主流程
@@ -335,8 +360,8 @@ static NSString *const kAxsLogFileName = @"BtCallSpeaker.log";
 - (void)axs_attemptForceSpeakerWithReason:(NSString *)reason {
     if (!self.callActive) return;
 
-    BOOL bt = [self axs_isBluetoothRouteActive];
-    [self axs_log:[NSString stringWithFormat:@"[%@] 蓝牙检测=%d，当前路由：%@",
+    BOOL bt = [self axs_isBluetoothRecentlyConnected];
+    [self axs_log:[NSString stringWithFormat:@"[%@] 蓝牙检测(含60s记忆)=%d，当前路由：%@",
                   reason, bt, [self axs_routeDescription]]];
 
     // 需求：仅蓝牙连接时才强制免提。若当前既没有蓝牙输出也没有蓝牙输入，
@@ -442,7 +467,7 @@ static NSString *const kAxsLogFileName = @"BtCallSpeaker.log";
     if ([self axs_isSpeakerOutputActive]) return; // 已在扬声器，无需动作。
 
     // 通话中且蓝牙仍连接、输出却不是扬声器：重新切回。
-    if ([self axs_isBluetoothRouteActive]) {
+    if ([self axs_isBluetoothConnected]) {
         self.routeGuardCount++;
         [self axs_log:[NSString stringWithFormat:@"守护：检测到输出离开扬声器（第 %ld 次），重新强制。",
                       (long)self.routeGuardCount]];
