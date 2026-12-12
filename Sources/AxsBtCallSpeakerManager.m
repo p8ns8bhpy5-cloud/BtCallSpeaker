@@ -133,7 +133,12 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     // 2) 重活（配置读取、CallKit、CoreMotion、通知）延迟到主 runloop 就绪后，避免 ctor 过早初始化。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        [self axs_install];
+        @try {
+            [self axs_install];
+        } @catch (NSException *e) {
+            // 启动阶段任何异常都只记录，绝不让 SpringBoard 崩溃进入安全模式。
+            [self axs_log:[NSString stringWithFormat:@"axs_install 启动异常(已捕获): %@", e]];
+        }
     });
 }
 
@@ -154,12 +159,17 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     [self axs_updateMotion];
 
     dispatch_async(self.workQueue, ^{
-        [self axs_logRoute:@"启动时路由"];
-        [self axs_logBluetoothDevices:@"启动时蓝牙"];
-        [self axs_log:[NSString stringWithFormat:@"TU 路由通道：TUCallCenter 可用=%d routeController=%d（非通话时为 nil 属正常）",
-                      self.callRoute.tuAvailable, self.callRoute.routeControllerReady]];
-        // 常驻进程读取系统蓝牙历史并写缓存，供设置面板在读不到系统组容器时兜底。
-        [self axs_refreshDeviceCache];
+        @try {
+            [self axs_logRoute:@"启动时路由"];
+            [self axs_logBluetoothDevices:@"启动时蓝牙"];
+            // 关键：启动阶段绝不触碰 TUCallCenter/TelephonyUtilities。
+            // 其类解析（NSClassFromString/dlopen）在 SpringBoard 启动早期后台线程执行，
+            // 曾导致崩溃进入安全模式；TU 通话路由通道延迟到“电话接通后”惰性使用。
+            // 常驻进程读取系统蓝牙历史并写缓存，供设置面板在读不到系统组容器时兜底。
+            [self axs_refreshDeviceCache];
+        } @catch (NSException *e) {
+            [self axs_log:[NSString stringWithFormat:@"启动后台任务异常(已捕获，不影响 SpringBoard): %@", e]];
+        }
     });
     [self axs_log:@"监听已安装：TUCallCenter 通知 + CXCallObserver + AVAudioSession 路由 + CoreMotion。"];
 }
@@ -599,9 +609,8 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
         for (NSString *n in [self axs_currentBluetoothPortNames]) {
             if ([n isKindOfClass:[NSString class]] && n.length) [liveNames addObject:n];
         }
-        for (NSString *n in self.callRoute.liveBluetoothRouteNames) {
-            if ([n isKindOfClass:[NSString class]] && n.length) [liveNames addObject:n];
-        }
+        // 注意：缓存刷新（含启动时）不调用 TU 路由，避免启动期触发 TelephonyUtilities 类解析；
+        // 通话中的实时路由切换由 CallRoute 的 pickRoute: 通道负责，不依赖这里的缓存。
         NSMutableSet<NSString *> *liveAddresses = [NSMutableSet set];
         for (AxsBtCallSpeakerBluetoothDevice *d in [AxsBtCallSpeakerBluetooth axs_connectedDevices]) {
             if (d.address.length) [liveAddresses addObject:d.address];
@@ -719,7 +728,11 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     // 通话路由控制器通常在接通后才就绪，延迟打印一次完整路由表，便于真机确认 TU 通道。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        [self axs_log:[NSString stringWithFormat:@"TU 通话路由诊断：\n%@", [self.callRoute diagnosticDescription]]];
+        @try {
+            [self axs_log:[NSString stringWithFormat:@"TU 通话路由诊断：\n%@", [self.callRoute diagnosticDescription]]];
+        } @catch (NSException *e) {
+            [self axs_log:[NSString stringWithFormat:@"TU 诊断异常(已捕获): %@", e]];
+        }
     });
 }
 
@@ -906,6 +919,7 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
 }
 
 - (void)axs_routeGuardTick {
+    @try {
     if (!self.callActive || !self.targetPolicy.length) { [self axs_stopRouteGuard]; return; }
     if (self.routeGuardCount >= 10) {
         [self axs_stopRouteGuard];
@@ -933,6 +947,9 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     // force 方法内部优先走 TU pick，并在 TU 不可用时自行回退 override/UI，这里不再重复调 UI。
     if (wantSpeaker) [self axs_forceSpeaker];
     else [self axs_forceEarpiece];
+    } @catch (NSException *e) {
+        [self axs_log:[NSString stringWithFormat:@"路由守护异常(已捕获): %@", e]];
+    }
 }
 
 #pragma mark - 摇一摇切换免提（CoreMotion，无需授权）
@@ -988,6 +1005,7 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
 }
 
 - (void)axs_handleShakeMagnitude:(double)magnitude source:(NSString *)source {
+    @try {
     if (!self.callActive) return;
     // 总开关关闭时不响应摇一摇（即使监听仍在）。
     if (![[AxsBtCallSpeakerConfig axs_btcallspeaker_shared] axs_btcallspeaker_isEnabled]) return;
@@ -1006,6 +1024,9 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     self.targetPolicy = next;
     if ([next isEqualToString:kAxsPolicySpeaker]) [self axs_forceSpeaker];
     else [self axs_forceEarpiece];
+    } @catch (NSException *e) {
+        [self axs_log:[NSString stringWithFormat:@"摇一摇处理异常(已捕获): %@", e]];
+    }
 }
 
 #pragma mark - UI 按钮兜底（运行时动态查找，不写死 iOS17 类名）
