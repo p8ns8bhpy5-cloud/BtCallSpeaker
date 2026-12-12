@@ -25,14 +25,20 @@
                     speaker:(NSUInteger)speaker
                    earpiece:(NSUInteger)earpiece
                     enabled:(BOOL)enabled;
-- (CGFloat)axs_preferredHeightForWidth:(CGFloat)width;
++ (CGFloat)axs_heightForWidth:(CGFloat)width;
 @end
 
 @implementation AxsBtCallSpeakerHeaderView
 
++ (CGFloat)axs_heightForWidth:(CGFloat)width {
+    // 固定高度：上排图标/标题 56 + 间距 14 + 状态卡 62 + 上下边距 28
+    return 160;
+}
+
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.backgroundColor = [UIColor clearColor];
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth;
 
         _iconView = [[UIImageView alloc] init];
         _iconView.contentMode = UIViewContentModeScaleAspectFill;
@@ -42,8 +48,10 @@
         _iconView.layer.shadowOpacity = 0.18;
         _iconView.layer.shadowOffset = CGSizeMake(0, 4);
         _iconView.layer.shadowRadius = 8;
-        UIImage *icon = [AxsBtCallSpeakerUI axs_pluginIcon];
-        if (icon) _iconView.image = icon;
+        @try {
+            UIImage *icon = [AxsBtCallSpeakerUI axs_pluginIcon];
+            if (icon) _iconView.image = icon;
+        } @catch (__unused NSException *e) {}
         [self addSubview:_iconView];
 
         _titleLabel = [[UILabel alloc] init];
@@ -55,18 +63,24 @@
         _subtitleLabel = [[UILabel alloc] init];
         _subtitleLabel.font = [UIFont systemFontOfSize:13];
         _subtitleLabel.textColor = [UIColor secondaryLabelColor];
-        _subtitleLabel.numberOfLines = 0;
+        _subtitleLabel.numberOfLines = 2;
         _subtitleLabel.text = @"连接指定蓝牙后，来电接通自动切到手机扬声器免提或听筒";
         [self addSubview:_subtitleLabel];
 
-        _cardView = [AxsBtCallSpeakerUI axs_cardView];
+        _cardView = [[UIView alloc] init];
+        _cardView.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+        _cardView.layer.cornerRadius = 16;
+        _cardView.layer.masksToBounds = YES;
         _cardView.userInteractionEnabled = YES;
         UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self
                                                                               action:@selector(axs_cardTapped)];
         [_cardView addGestureRecognizer:tap];
         [self addSubview:_cardView];
 
-        _dotView = [AxsBtCallSpeakerUI axs_statusDotConnected:NO];
+        _dotView = [[UIView alloc] init];
+        _dotView.layer.cornerRadius = 4.5;
+        _dotView.layer.masksToBounds = YES;
+        _dotView.backgroundColor = [UIColor systemGray3Color];
         [_cardView addSubview:_dotView];
 
         _summaryLabel = [[UILabel alloc] init];
@@ -97,61 +111,61 @@
                     speaker:(NSUInteger)speaker
                    earpiece:(NSUInteger)earpiece
                     enabled:(BOOL)enabled {
-    if (!enabled) {
-        self.dotView.backgroundColor = [UIColor systemGray3Color];
-        self.summaryLabel.text = @"功能已关闭";
-        self.detailLabel.text = @"点此开启";
-        return;
-    }
-    if (selected == 0) {
-        self.dotView.backgroundColor = [UIColor systemGray3Color];
-        self.summaryLabel.text = @"尚未选择蓝牙设备";
-        self.detailLabel.text = @"去选择";
-    } else {
-        self.dotView.backgroundColor = online > 0 ? [UIColor systemGreenColor] : [UIColor systemOrangeColor];
-        self.summaryLabel.text = [NSString stringWithFormat:@"已选 %lu 台 · 在线 %lu 台",
-                                  (unsigned long)selected, (unsigned long)online];
-        self.detailLabel.text = [NSString stringWithFormat:@"免提 %lu · 听筒 %lu",
-                                 (unsigned long)speaker, (unsigned long)earpiece];
-    }
-}
-
-- (CGFloat)axs_preferredHeightForWidth:(CGFloat)width {
-    return 162;
+    @try {
+        if (!enabled) {
+            self.dotView.backgroundColor = [UIColor systemGray3Color];
+            self.summaryLabel.text = @"功能已关闭";
+            self.detailLabel.text = @"点此开启";
+            return;
+        }
+        if (selected == 0) {
+            self.dotView.backgroundColor = [UIColor systemGray3Color];
+            self.summaryLabel.text = @"尚未选择蓝牙设备";
+            self.detailLabel.text = @"去选择";
+        } else {
+            self.dotView.backgroundColor = online > 0 ? [UIColor systemGreenColor] : [UIColor systemOrangeColor];
+            self.summaryLabel.text = [NSString stringWithFormat:@"已选 %lu 台 · 在线 %lu 台",
+                                      (unsigned long)selected, (unsigned long)online];
+            self.detailLabel.text = [NSString stringWithFormat:@"免提 %lu · 听筒 %lu",
+                                     (unsigned long)speaker, (unsigned long)earpiece];
+        }
+    } @catch (__unused NSException *e) {}
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat w = self.bounds.size.width;
-    CGFloat side = 16;
-    CGFloat top = 14;
-    CGFloat iconSize = 56;
+    @try {
+        CGFloat w = self.bounds.size.width;
+        if (w <= 0) return;
+        CGFloat side = 16;
+        CGFloat top = 14;
+        CGFloat iconSize = 56;
 
-    self.iconView.frame = CGRectMake(side, top, iconSize, iconSize);
+        self.iconView.frame = CGRectMake(side, top, iconSize, iconSize);
 
-    CGFloat textX = side + iconSize + 14;
-    CGFloat textW = w - textX - side;
-    self.titleLabel.frame = CGRectMake(textX, top + 2, textW, 26);
-    CGFloat subH = [self.subtitleLabel sizeThatFits:CGSizeMake(textW, CGFLOAT_MAX)].height;
-    self.subtitleLabel.frame = CGRectMake(textX, top + 32, textW, subH);
+        CGFloat textX = side + iconSize + 14;
+        CGFloat textW = MAX(w - textX - side, 40);
+        self.titleLabel.frame = CGRectMake(textX, top + 2, textW, 26);
+        self.subtitleLabel.frame = CGRectMake(textX, top + 32, textW, 34);
 
-    CGFloat cardY = top + iconSize + 14;
-    CGFloat cardH = 62;
-    CGFloat cardW = w - side * 2;
-    self.cardView.frame = CGRectMake(side, cardY, cardW, cardH);
+        CGFloat cardY = top + iconSize + 14;
+        CGFloat cardH = 62;
+        CGFloat cardW = w - side * 2;
+        self.cardView.frame = CGRectMake(side, cardY, cardW, cardH);
 
-    CGFloat dot = 9;
-    self.dotView.frame = CGRectMake(16, (cardH - dot) / 2.0, dot, dot);
+        CGFloat dot = 9;
+        self.dotView.frame = CGRectMake(16, (cardH - dot) / 2.0, dot, dot);
 
-    [self.detailLabel sizeToFit];
-    CGFloat detailW = self.detailLabel.bounds.size.width;
-    CGFloat chevW = 12, chevH = 14;
-    self.chevronView.frame = CGRectMake(cardW - 16 - chevW, (cardH - chevH) / 2.0, chevW, chevH);
-    self.detailLabel.frame = CGRectMake(cardW - 16 - chevW - 8 - detailW, 0, detailW, cardH);
+        [self.detailLabel sizeToFit];
+        CGFloat detailW = MIN(self.detailLabel.bounds.size.width, cardW * 0.45);
+        CGFloat chevW = 12, chevH = 14;
+        self.chevronView.frame = CGRectMake(cardW - 16 - chevW, (cardH - chevH) / 2.0, chevW, chevH);
+        self.detailLabel.frame = CGRectMake(cardW - 16 - chevW - 8 - detailW, 0, detailW, cardH);
 
-    CGFloat sumX = 16 + dot + 10;
-    CGFloat sumW = cardW - sumX - 16 - chevW - 8 - detailW - 8;
-    self.summaryLabel.frame = CGRectMake(sumX, 0, MAX(sumW, 40), cardH);
+        CGFloat sumX = 16 + dot + 10;
+        CGFloat sumW = MAX(cardW - sumX - 16 - chevW - 8 - detailW - 8, 40);
+        self.summaryLabel.frame = CGRectMake(sumX, 0, sumW, cardH);
+    } @catch (__unused NSException *e) {}
 }
 
 @end
@@ -161,6 +175,7 @@
 @interface AxsBtCallSpeakerRootListController ()
 @property (nonatomic, strong) AxsBtCallSpeakerHeaderView *headerView;
 @property (nonatomic, strong) NSTimer *headerTimer;
+@property (nonatomic, assign) BOOL headerInstalled;
 @end
 
 @implementation AxsBtCallSpeakerRootListController
@@ -177,41 +192,63 @@
     [super viewDidLoad];
     self.title = @"蓝牙通话免提";
     self.navigationItem.title = @"蓝牙通话免提";
-    [self axs_setupHeader];
+    [self axs_installHeaderOnce];
 }
 
-- (void)axs_setupHeader {
-    self.headerView = [[AxsBtCallSpeakerHeaderView alloc]
-                       initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 162)];
-    __weak typeof(self) weakSelf = self;
-    self.headerView.onTapCard = ^{
-        [weakSelf axs_btcs_openDevices:nil];
-    };
-    self.tableView.tableHeaderView = self.headerView;
-    [self axs_refreshHeader];
-}
-
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    if (self.tableView.tableHeaderView == self.headerView) {
-        CGFloat w = self.tableView.bounds.size.width;
-        CGFloat h = [self.headerView axs_preferredHeightForWidth:w];
-        CGRect f = self.headerView.frame;
-        if (f.size.width != w || f.size.height != h) {
-            f.size.width = w;
-            f.size.height = h;
-            self.headerView.frame = f;
-            self.tableView.tableHeaderView = self.headerView;
-        }
+/// 一次性安装顶部头部：只在 viewDidLoad 执行，避免在 viewDidLayoutSubviews 反复回写 tableHeaderView
+/// 与 PSListController 私有布局冲突。
+- (void)axs_installHeaderOnce {
+    if (self.headerInstalled) return;
+    self.headerInstalled = YES;
+    @try {
+        CGFloat w = CGRectGetWidth(self.tableView.bounds);
+        if (w <= 0) w = [UIScreen mainScreen].bounds.size.width;
+        CGFloat h = [AxsBtCallSpeakerHeaderView axs_heightForWidth:w];
+        AxsBtCallSpeakerHeaderView *header = [[AxsBtCallSpeakerHeaderView alloc] initWithFrame:CGRectMake(0, 0, w, h)];
+        __weak typeof(self) weakSelf = self;
+        header.onTapCard = ^{
+            [weakSelf axs_btcs_openDevices:nil];
+        };
+        self.headerView = header;
+        self.tableView.tableHeaderView = header;
+        [self axs_refreshHeader];
+    } @catch (__unused NSException *e) {
+        self.headerView = nil;
     }
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self axs_installHeaderOnce];
     [self axs_btcs_refreshDynamicTitles];
     [self reloadSpecifiers];
     [self axs_refreshHeader];
     [self axs_startHeaderTimer];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // 首次布局完成后，若宽度从 0 变为实际值，仅校正一次 header 宽度（不重复 set tableHeaderView）。
+    [self axs_syncHeaderWidthOnce];
+}
+
+- (void)axs_syncHeaderWidthOnce {
+    @try {
+        if (!self.headerView) return;
+        CGFloat w = CGRectGetWidth(self.tableView.bounds);
+        if (w <= 0) return;
+        CGFloat h = [AxsBtCallSpeakerHeaderView axs_heightForWidth:w];
+        CGRect f = self.headerView.frame;
+        if (f.size.width != w || f.size.height != h) {
+            f.size.width = w;
+            f.size.height = h;
+            self.headerView.frame = f;
+            // 仅在高度变化时重新赋值以触发 tableView 重新计算 header 占位。
+            if (self.tableView.tableHeaderView == self.headerView) {
+                self.tableView.tableHeaderView = self.headerView;
+            }
+        }
+    } @catch (__unused NSException *e) {}
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
@@ -241,32 +278,35 @@
 }
 
 - (void)axs_refreshHeader {
-    NSDictionary *prefs = axs_btcallspeaker_readPreferences();
-    BOOL enabled = prefs[@"enabled"] ? [prefs[@"enabled"] boolValue] : YES;
-
-    NSDictionary *policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : @{};
-    NSUInteger selected = policies.count;
-    NSUInteger speaker = 0, earpiece = 0;
-    for (NSString *key in policies) {
-        NSString *value = policies[key];
-        if ([value isEqualToString:@"speaker"]) speaker++;
-        else if ([value isEqualToString:@"earpiece"]) earpiece++;
-    }
-
-    NSUInteger online = 0;
+    if (!self.headerView) return;
     @try {
-        NSString *cachePath = axs_btcs_deviceCachePath();
-        NSDictionary *root = [NSDictionary dictionaryWithContentsOfFile:cachePath];
-        NSDictionary *cmap = [root[@"connectedMap"] isKindOfClass:[NSDictionary class]] ? root[@"connectedMap"] : nil;
-        for (NSString *addr in policies) {
-            NSString *norm = axs_btcallspeaker_normalizeAddress(addr);
-            NSDictionary *st = cmap[addr];
-            if (![st isKindOfClass:[NSDictionary class]] && norm.length) st = cmap[norm];
-            if ([st isKindOfClass:[NSDictionary class]] && [st[@"connected"] boolValue]) online++;
-        }
-    } @catch (__unused NSException *e) {}
+        NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+        BOOL enabled = prefs[@"enabled"] ? [prefs[@"enabled"] boolValue] : YES;
 
-    [self.headerView axs_updateSelected:selected online:online speaker:speaker earpiece:earpiece enabled:enabled];
+        NSDictionary *policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : @{};
+        NSUInteger selected = policies.count;
+        NSUInteger speaker = 0, earpiece = 0;
+        for (NSString *key in policies) {
+            NSString *value = policies[key];
+            if ([value isEqualToString:@"speaker"]) speaker++;
+            else if ([value isEqualToString:@"earpiece"]) earpiece++;
+        }
+
+        NSUInteger online = 0;
+        @try {
+            NSString *cachePath = axs_btcs_deviceCachePath();
+            NSDictionary *root = [NSDictionary dictionaryWithContentsOfFile:cachePath];
+            NSDictionary *cmap = [root[@"connectedMap"] isKindOfClass:[NSDictionary class]] ? root[@"connectedMap"] : nil;
+            for (NSString *addr in policies) {
+                NSString *norm = axs_btcallspeaker_normalizeAddress(addr);
+                NSDictionary *st = cmap[addr];
+                if (![st isKindOfClass:[NSDictionary class]] && norm.length) st = cmap[norm];
+                if ([st isKindOfClass:[NSDictionary class]] && [st[@"connected"] boolValue]) online++;
+            }
+        } @catch (__unused NSException *e) {}
+
+        [self.headerView axs_updateSelected:selected online:online speaker:speaker earpiece:earpiece enabled:enabled];
+    } @catch (__unused NSException *e) {}
 }
 
 #pragma mark - 动态标题（已选设备数）
