@@ -174,7 +174,7 @@ static NSString *const kAxsHomeSpeakerProximity = @"speaker_proximity";
     self.tableView.rowHeight = 56;
     self.tableView.estimatedRowHeight = 56;
     self.tableView.separatorInset = UIEdgeInsetsMake(0, 20, 0, 16);
-    // 作为 PSListController 容器的子控制器时，仍让系统自动避开导航栏/安全区。
+    // 让系统自动避开导航栏/安全区。
     if (@available(iOS 11.0, *)) {
         self.tableView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentAutomatic;
     }
@@ -248,36 +248,52 @@ static NSString *const kAxsHomeSpeakerProximity = @"speaker_proximity";
 #pragma mark - 数据加载
 
 - (void)axs_reload {
-    NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+    // 整体保护：偏好读取 / 一次性迁移 / 蓝牙枚举任一环节在设置进程异常，都不能让面板闪退，
+    // 最坏情况是显示空设备列表与默认开关。
+    @try {
+        NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+        if (![prefs isKindOfClass:[NSDictionary class]]) prefs = @{};
 
-    // 一次性迁移（v1.5.0）：旧版“免提(speaker)”配合全局贴耳开关（默认开）等价于新版第三模式
-    // “免提贴耳听筒(speaker_proximity)”。仅在迁移标记缺失时执行一次，避免覆盖用户之后的手动选择。
-    [self axs_migrateLegacyPoliciesIfNeeded:prefs];
-    prefs = axs_btcallspeaker_readPreferences();
+        // 一次性迁移（v1.5.0）：旧版“免提(speaker)”配合全局贴耳开关（默认开）等价于新版第三模式
+        // “免提贴耳听筒(speaker_proximity)”。仅在迁移标记缺失时执行一次，避免覆盖用户之后的手动选择。
+        [self axs_migrateLegacyPoliciesIfNeeded:prefs];
+        prefs = axs_btcallspeaker_readPreferences();
+        if (![prefs isKindOfClass:[NSDictionary class]]) prefs = @{};
 
-    self.enabled = prefs[@"enabled"] ? [prefs[@"enabled"] boolValue] : YES;
-    self.policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : @{};
-    NSDictionary *storedNames = [prefs[@"deviceNames"] isKindOfClass:[NSDictionary class]] ? prefs[@"deviceNames"] : @{};
-    self.names = [storedNames mutableCopy] ?: [NSMutableDictionary dictionary];
+        self.enabled = prefs[@"enabled"] ? [prefs[@"enabled"] boolValue] : YES;
+        self.policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : @{};
+        NSDictionary *storedNames = [prefs[@"deviceNames"] isKindOfClass:[NSDictionary class]] ? prefs[@"deviceNames"] : @{};
+        self.names = [storedNames mutableCopy] ?: [NSMutableDictionary dictionary];
 
-    self.devices = [AxsBtCallSpeakerDeviceEnumerator axs_enumerateDevices];
+        @try {
+            self.devices = [AxsBtCallSpeakerDeviceEnumerator axs_enumerateDevices];
+        } @catch (__unused NSException *e) {
+            self.devices = @[];
+        }
+        if (![self.devices isKindOfClass:[NSArray class]]) self.devices = @[];
 
-    // 补全设备名缓存。
-    BOOL changed = NO;
-    for (NSString *address in self.policies) {
-        if (![address isKindOfClass:[NSString class]] || address.length == 0) continue;
-        if (self.names[address].length) continue;
-        for (AxsBtCallSpeakerDeviceInfo *d in self.devices) {
-            if ([d.address isEqualToString:address] && d.name.length) {
-                self.names[address] = d.name;
-                changed = YES;
-                break;
+        // 补全设备名缓存。
+        BOOL changed = NO;
+        for (NSString *address in self.policies) {
+            if (![address isKindOfClass:[NSString class]] || address.length == 0) continue;
+            if (self.names[address].length) continue;
+            for (AxsBtCallSpeakerDeviceInfo *d in self.devices) {
+                if ([d.address isEqualToString:address] && d.name.length) {
+                    self.names[address] = d.name;
+                    changed = YES;
+                    break;
+                }
             }
         }
-    }
-    if (changed) {
-        NSError *error = nil;
-        axs_btcallspeaker_writePreference(@"deviceNames", [self.names copy], &error);
+        if (changed) {
+            NSError *error = nil;
+            axs_btcallspeaker_writePreference(@"deviceNames", [self.names copy], &error);
+        }
+    } @catch (__unused NSException *e) {
+        self.enabled = YES;
+        self.policies = @{};
+        self.names = [NSMutableDictionary dictionary];
+        self.devices = @[];
     }
 
     [self.switchCard axs_setOn:self.enabled animated:NO];
@@ -417,7 +433,7 @@ static NSString *const kAxsHomeSpeakerProximity = @"speaker_proximity";
         cell.textLabel.text = @"在 Filza 中打开日志";
     } else {
         cell.textLabel.text = @"版本";
-        cell.detailTextLabel.text = @"1.5.0";
+        cell.detailTextLabel.text = @"1.5.1";
         cell.accessoryType = UITableViewCellAccessoryNone;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }

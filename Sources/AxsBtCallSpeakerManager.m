@@ -22,7 +22,7 @@ static NSString *const kAxsTUCallCenterResetNotification = @"TUCallCenterResetCa
 static NSString *const kAxsLogFileName = @"BtCallSpeaker.log";
 
 // 插件版本（与 control / Info.plist / build.yml 保持一致），启动日志打印以便真机核对实际运行版本。
-static NSString *const kAxsVersion = @"1.5.0";
+static NSString *const kAxsVersion = @"1.5.1";
 
 // 面板打开“选择蓝牙设备”页时 post，让常驻 SpringBoard 立即刷新实时连接缓存。
 static NSString *const kAxsRefreshDevicesNotification = @"com.axs.btcallspeaker.refresh-devices";
