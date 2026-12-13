@@ -22,7 +22,7 @@ static NSString *const kAxsTUCallCenterResetNotification = @"TUCallCenterResetCa
 static NSString *const kAxsLogFileName = @"BtCallSpeaker.log";
 
 // 插件版本（与 control / Info.plist / build.yml 保持一致），启动日志打印以便真机核对实际运行版本。
-static NSString *const kAxsVersion = @"1.4.0";
+static NSString *const kAxsVersion = @"1.4.1";
 
 // 面板打开“选择蓝牙设备”页时 post，让常驻 SpringBoard 立即刷新实时连接缓存。
 static NSString *const kAxsRefreshDevicesNotification = @"com.axs.btcallspeaker.refresh-devices";
@@ -55,7 +55,8 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
 
 @property (nonatomic, assign) BOOL started;
 @property (nonatomic, assign) BOOL callActive;
-@property (nonatomic, copy) NSString *targetPolicy;   // 本轮通话目标策略 speaker/earpiece
+@property (nonatomic, copy) NSString *targetPolicy;   // 本轮通话目标策略 speaker/earpiece（贴耳时为“拿开后恢复”的策略）
+@property (nonatomic, copy) NSString *lockedPolicy;   // 本轮通话首次命中后锁定的策略，不被 HFP 协商/端口消失/匹配失败覆盖
 @property (nonatomic, assign) NSInteger routeGuardCount;
 @property (nonatomic, strong) NSTimer *routeGuardTimer;
 @property (nonatomic, strong) NSDate *lastOverrideAt;
@@ -449,9 +450,14 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
             [self axs_refreshDeviceCache];
         }
     });
-    if (self.callActive && self.targetPolicy.length) {
+    if (self.callActive) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self axs_routeGuardTick];
+            // 已锁定：直接守护纠正；未锁定：借这次路由变化（常见于 HFP 端口建立）立即重新评估并尝试锁定。
+            if (self.lockedPolicy.length) {
+                [self axs_routeGuardTick];
+            } else {
+                [self axs_applyPolicyWithReason:@"路由变化重评估"];
+            }
         });
     }
 }
@@ -878,6 +884,14 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
         return nil;
     }
 
+    // 0) 粘性连接状态匹配（最高优先级）：
+    //    通话接通瞬间蓝牙 HFP 音频通道往往还在协商（1~3s），此时 AVAudioSession 没有蓝牙端口、
+    //    BluetoothManager 批量查询在 SpringBoard 也可能返回空；但通话前耳机可能已通过 A2DP/事件
+    //    处于连接状态。self.connectionState 由 BM 连接/断开事件与设备缓存维护，是跨 HFP 协商的
+    //    粘性事实来源。这里对“已勾选且近期仍处于连接态”的设备直接采用其策略，避免接通初期漏判。
+    NSString *stickyPolicy = [self axs_policyFromStickyConnectionState:policies];
+    if (stickyPolicy.length) return stickyPolicy;
+
     // 1) 精确匹配：BluetoothManager.connectedDevices 的地址命中配置。
     NSString *matchedName = nil;
     NSString *policy = [AxsBtCallSpeakerBluetooth axs_policyForConnectedDevicesWithPolicies:policies
@@ -921,6 +935,79 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     return nil;
 }
 
+/// 基于粘性连接状态（BM 事件 + 设备缓存）匹配已勾选设备的策略。
+/// 只信任“近期有正向连接证据”的设备：connected=YES 且 lastPositiveAt 在 120s 内，
+/// 或缓存/事件明确记录 connected=YES（无时间戳时也接受，由断开事件负责翻转为 NO）。
+/// 多台同时连接时优先音频设备、其次最近连接；无法区分时取最近正向连接的一台。
+- (NSString *)axs_policyFromStickyConnectionState:(NSDictionary<NSString *, NSString *> *)policies {
+    [self axs_ensureConnectionStateLoaded];
+
+    // 磁盘 connectedMap 兜底：SB 可能刚重启、内存状态尚未刷新，直接读最近一次落盘的粘性连接表。
+    NSDictionary *diskMap = nil;
+    @try {
+        NSDictionary *root = [NSDictionary dictionaryWithContentsOfFile:axs_btcs_deviceCachePath()];
+        id m = root[@"connectedMap"];
+        if ([m isKindOfClass:[NSDictionary class]]) diskMap = m;
+    } @catch (__unused NSException *e) {}
+
+    if (self.connectionState.count == 0 && diskMap.count == 0) return nil;
+
+    NSDate *now = [NSDate date];
+    const NSTimeInterval kStickyWindow = 300.0; // 5 分钟内的正向连接证据都可信（耳机可能空闲无音频）。
+    NSString *bestAddr = nil;
+    NSString *bestPolicy = nil;
+    NSDate *bestPositiveAt = nil;
+    BOOL bestAudio = NO;
+
+    for (NSString *addr in policies) {
+        if (![addr isKindOfClass:[NSString class]] || addr.length == 0) continue;
+        NSString *policy = policies[addr];
+        if (![policy isKindOfClass:[NSString class]] || policy.length == 0) continue;
+
+        NSDictionary *st = self.connectionState[addr];
+        if (![st isKindOfClass:[NSDictionary class]]) st = diskMap[addr];
+        if (![st isKindOfClass:[NSDictionary class]]) continue;
+        if (![st[@"connected"] boolValue]) continue;
+
+        NSDate *positiveAt = nil;
+        id ts = st[@"lastPositiveAt"];
+        if ([ts isKindOfClass:[NSDate class]]) positiveAt = ts;
+        // 有时间戳则要求近期（300s）内仍有正向连接，避免拿到早已断开的陈旧缓存；
+        // 无时间戳（旧版缓存/事件）时只要 connected=YES 也接受，由断开事件负责翻转。
+        if (positiveAt && [now timeIntervalSinceDate:positiveAt] > kStickyWindow) continue;
+
+        BOOL isAudio = NO;
+        id audioFlag = st[@"audioConnected"];
+        if ([audioFlag isKindOfClass:[NSNumber class]]) isAudio = [audioFlag boolValue];
+
+        // 选择优先级：音频设备 > 非音频；同级取最近正向连接。
+        BOOL better = NO;
+        if (!bestAddr) {
+            better = YES;
+        } else if (isAudio != bestAudio) {
+            better = isAudio;
+        } else if (positiveAt && bestPositiveAt) {
+            better = [positiveAt compare:bestPositiveAt] == NSOrderedDescending;
+        }
+        if (better) {
+            bestAddr = addr;
+            bestPolicy = policy;
+            bestPositiveAt = positiveAt;
+            bestAudio = isAudio;
+        }
+    }
+
+    if (bestPolicy.length) {
+        NSString *name = self.connectionState[bestAddr][@"name"];
+        if (!name.length) name = diskMap[bestAddr][@"name"];
+        [self axs_log:[NSString stringWithFormat:@"粘性连接状态命中已选蓝牙设备：%@(%@) -> %@",
+                      name.length ? name : bestAddr, bestAddr,
+                      [bestPolicy isEqualToString:kAxsPolicySpeaker] ? @"speaker" : @"earpiece"]];
+        return bestPolicy;
+    }
+    return nil;
+}
+
 #pragma mark - 通话接通 / 结束
 
 - (void)axs_handleCallConnectedWithSource:(NSString *)source {
@@ -930,13 +1017,34 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     }
     self.callActive = YES;
     self.targetPolicy = nil;
+    self.lockedPolicy = nil;
     self.routeGuardCount = 0;
     [self axs_log:[NSString stringWithFormat:@"★ 通话接通（来源 %@），开始判断蓝牙设备与策略。", source]];
 
-    // 接通后前 ~4 秒是系统 HFP 路由协商/回拉窗口：首次立即（0.05s），随后密集强制重试，
-    // 每次都以 AVAudioSession 实际输出为准，尽快把实际路由切到目标，避免等守护数秒才生效。
+    // 接通瞬间先做一次粘性匹配：若通话前耳机已连接（A2DP/BM 事件），立即锁定策略，
+    // 不必等待 HFP 音频端口建立。锁定后本轮通话不再因端口暂时消失而丢失目标。
+    @try {
+        NSString *early = [self axs_resolvePolicy];
+        if (early.length) {
+            self.lockedPolicy = early;
+            self.targetPolicy = early;
+            [self axs_log:[NSString stringWithFormat:@"接通瞬间锁定策略：%@（%@）",
+                          [early isEqualToString:kAxsPolicySpeaker] ? @"免提(扬声器)" : @"听筒", source]];
+        }
+    } @catch (__unused NSException *e) {}
+
+    // 接通后立即异步刷新一次设备缓存（BM 逐设备查询 + 音频端口），尽快把 HFP 建立后的
+    // 实时连接状态写入 connectionState，供 0.05s 起的重试与守护补锁使用。
+    dispatch_async(self.workQueue, ^{
+        @try { [self axs_refreshDeviceCache]; } @catch (__unused NSException *e) {}
+    });
+
+    // 接通后前 ~9 秒是系统 HFP 路由协商/回拉窗口（微信视频通话的 HFP 建立可能更慢）：
+    // 首次立即（0.05s），随后密集强制重试，每次都以 AVAudioSession 实际输出为准，
+    // 尽快把实际路由切到目标，避免等守护数秒才生效。
     NSArray<NSNumber *> *delays = @[@(0.05), @(0.15), @(0.30), @(0.50), @(0.80),
-                                   @(1.20), @(1.70), @(2.30), @(3.00), @(4.00)];
+                                   @(1.20), @(1.70), @(2.30), @(3.00), @(4.00),
+                                   @(5.50), @(7.00), @(9.00)];
     for (NSNumber *d in delays) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
@@ -964,6 +1072,7 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     [self axs_log:[NSString stringWithFormat:@"通话结束（来源 %@），恢复系统默认路由。", source]];
     self.callActive = NO;
     self.targetPolicy = nil;
+    self.lockedPolicy = nil;
     self.wechatCallActive = NO;
     [self axs_stopRouteGuard];
     [self axs_stopProximityMonitoring];
@@ -984,14 +1093,28 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     // 贴耳期间由接近传感器接管为听筒，快速重试序列不得把它覆盖回蓝牙策略；
     // 仅更新“拿开后要恢复的目标策略”，不立即切换。
     if (self.proximityMonitoring && self.proximityCovered) {
-        NSString *resolved = [self axs_resolvePolicy];
-        if (resolved.length) self.targetPolicy = resolved;
+        // 已锁定策略时直接沿用，避免贴耳导致蓝牙端口消失、resolve 返回 nil 而丢失恢复目标。
+        NSString *resolved = self.lockedPolicy.length ? self.lockedPolicy : [self axs_resolvePolicy];
+        if (resolved.length) {
+            self.targetPolicy = resolved;
+            if (!self.lockedPolicy.length) self.lockedPolicy = resolved;
+        }
         [self axs_log:[NSString stringWithFormat:@"[%@] 贴耳中，保持听筒；已记录拿开后恢复策略=%@。",
                       reason, resolved ?: @"<无>"]];
         return;
     }
-    NSString *policy = [self axs_resolvePolicy];
-    if (!policy) return;
+
+    // 已锁定策略：本轮通话直接沿用，不再因 HFP 协商/端口暂时消失而重新解析或放弃。
+    NSString *policy = self.lockedPolicy.length ? self.lockedPolicy : [self axs_resolvePolicy];
+    if (!policy) {
+        // 尚未锁定（接通初期蓝牙确实未连接）：不干预，等待后续重试或路由变化事件再次评估。
+        return;
+    }
+    if (!self.lockedPolicy.length) {
+        self.lockedPolicy = policy;
+        [self axs_log:[NSString stringWithFormat:@"[%@] 锁定本轮策略：%@", reason,
+                      [policy isEqualToString:kAxsPolicySpeaker] ? @"免提(扬声器)" : @"听筒"]];
+    }
     self.targetPolicy = policy;
     [self axs_log:[NSString stringWithFormat:@"[%@] 应用策略：%@", reason,
                   [policy isEqualToString:kAxsPolicySpeaker] ? @"免提(扬声器)" : @"听筒"]];
@@ -1144,20 +1267,39 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     self.routeGuardTimer = nil;
 }
 
-/// 守护实际应保持的策略：贴耳时强制听筒，拿开后回到本轮蓝牙策略。
+/// 守护实际应保持的策略：贴耳时强制听筒，拿开后回到本轮锁定/目标策略。
 - (NSString *)axs_effectiveGuardPolicy {
     if (self.proximityMonitoring && self.proximityCovered) return kAxsPolicyEarpiece;
+    // 优先用锁定策略（粘性），避免贴耳/端口抖动期间 targetPolicy 被临时置空。
+    if (self.lockedPolicy.length) return self.lockedPolicy;
     return self.targetPolicy;
 }
 
 - (void)axs_routeGuardTick {
     @try {
+    if (!self.callActive) { [self axs_stopRouteGuard]; return; }
+
+    // 尚未锁定策略：每次守护都尝试补解析（覆盖 HFP 慢建立、BM 事件晚到），命中即锁定。
+    if (!self.lockedPolicy.length) {
+        NSString *resolved = [self axs_resolvePolicy];
+        if (resolved.length) {
+            self.lockedPolicy = resolved;
+            self.targetPolicy = resolved;
+            [self axs_log:[NSString stringWithFormat:@"守护补锁策略：%@",
+                          [resolved isEqualToString:kAxsPolicySpeaker] ? @"免提(扬声器)" : @"听筒"]];
+        } else {
+            return; // 仍无已勾选设备，不干预，继续等下一次 tick / 路由变化。
+        }
+    }
+
     NSString *guardPolicy = [self axs_effectiveGuardPolicy];
-    if (!self.callActive || !guardPolicy.length) { [self axs_stopRouteGuard]; return; }
+    if (!guardPolicy.length) return;
+
     // 守护只在“实际纠正”时计数；通话稳定后 satisfied=YES 直接返回，不会耗尽上限。
-    if (self.routeGuardCount >= 40) {
+    // 上限放宽到 120 次（0.6s/tick，约 72s 内的反复拉回都能对抗），覆盖微信视频通话 HFP 反复回拉。
+    if (self.routeGuardCount >= 120) {
         [self axs_stopRouteGuard];
-        [self axs_log:@"路由守护达到纠正上限 40 次，停止（避免反复切换）。"];
+        [self axs_log:@"路由守护达到纠正上限 120 次，停止（避免反复切换）。"];
         return;
     }
     // 与快速重试序列共享最小间隔，避免同一时刻叠加 pick。
@@ -1170,10 +1312,12 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
 
     // 贴耳切听筒时不受“蓝牙是否连接”限制（用户主动贴耳，必须落到听筒）。
     BOOL proximityOverride = (self.proximityMonitoring && self.proximityCovered);
-    // 其余情况仅当蓝牙仍连接时才需要对抗拉回；若蓝牙已断开，系统默认路由本身即合理。
+    // 已锁定策略时，即使此刻实时蓝牙端口检测为 NO（HFP 协商/贴耳会让端口短暂消失），
+    // 也继续守护到目标路由——策略基于通话前的粘性连接状态锁定，不能因瞬时端口消失而放弃。
+    BOOL locked = self.lockedPolicy.length > 0;
     BOOL bt = [self axs_isBluetoothConnectedViaAudioSession] ||
               [AxsBtCallSpeakerBluetooth axs_connectedDevices].count > 0;
-    if (!proximityOverride && !bt) return;
+    if (!proximityOverride && !locked && !bt) return;
 
     self.routeGuardCount++;
     BOOL tuPicked = wantSpeaker ? [self.callRoute isSpeakerPicked] : [self.callRoute isReceiverPicked];
@@ -1243,9 +1387,16 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
             // 贴耳：无论蓝牙策略是免提还是听筒，都强制落到内置听筒。
             [self axs_ensureRouteForPolicy:kAxsPolicyEarpiece reason:@"贴耳"];
         } else {
-            // 拿开：恢复本轮蓝牙策略（speaker 则回免提，earpiece 则保持听筒）。
-            NSString *policy = self.targetPolicy.length ? self.targetPolicy : [self axs_resolvePolicy];
-            if (policy.length) [self axs_ensureRouteForPolicy:policy reason:@"拿开恢复"];
+            // 拿开：恢复本轮锁定/目标策略（speaker 则回免提，earpiece 则保持听筒）。
+            // 优先 lockedPolicy（粘性），其次 targetPolicy，最后才重新解析（此时蓝牙可能尚未恢复）。
+            NSString *policy = self.lockedPolicy.length ? self.lockedPolicy
+                              : (self.targetPolicy.length ? self.targetPolicy : [self axs_resolvePolicy]);
+            if (policy.length) {
+                if (!self.lockedPolicy.length) self.lockedPolicy = policy;
+                [self axs_ensureRouteForPolicy:policy reason:@"拿开恢复"];
+            } else {
+                [self axs_log:@"拿开恢复：暂无锁定策略且未匹配到蓝牙设备，保持系统默认。"];
+            }
         }
     });
 }

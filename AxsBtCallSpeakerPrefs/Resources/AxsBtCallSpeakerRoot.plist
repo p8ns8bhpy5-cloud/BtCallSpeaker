@@ -13,7 +13,7 @@
 			<key>label</key>
 			<string>功能开关</string>
 			<key>footerText</key>
-			<string>开启后，仅当下方勾选的蓝牙设备连接时，来电接通才会按所选方式切换音频；未勾选设备或未连蓝牙时保持系统默认。贴耳时自动切到听筒，拿开后恢复所选方式；微信语音/视频通话同样适用。</string>
+			<string>开启后，仅当下方勾选的蓝牙设备连接时，来电接通才会按所选方式切换音频；未勾选设备或未连蓝牙时保持系统默认。贴耳时自动切到听筒，拿开后恢复所选方式。蜂窝通话与微信语音/视频通话（经系统通话通道）均适用。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -46,18 +46,6 @@
 			<string>贴耳自动切听筒</string>
 			<key>key</key>
 			<string>proximityToEarpiece</string>
-			<key>defaults</key>
-			<string>com.axs.btcallspeaker</string>
-			<key>default</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>支持微信语音/视频通话</string>
-			<key>key</key>
-			<string>wechatSupport</string>
 			<key>defaults</key>
 			<string>com.axs.btcallspeaker</string>
 			<key>default</key>
@@ -106,7 +94,7 @@
 			<key>key</key>
 			<string>version</string>
 			<key>default</key>
-			<string>1.4.0</string>
+			<string>1.4.1</string>
 		</dict>
 
 	</array>
