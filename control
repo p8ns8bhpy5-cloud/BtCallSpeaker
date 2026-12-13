@@ -1,6 +1,6 @@
 Package: com.axs.btcallspeaker
 Name: 蓝牙通话免提
-Version: 1.6.1
+Version: 1.7.0
 Architecture: iphoneos-arm64
 Description: 勾选指定蓝牙设备后，来电接通自动切到手机扬声器免提或听筒；每台设备可单独选择免提或听筒。
 Maintainer: Axs

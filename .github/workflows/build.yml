@@ -46,7 +46,7 @@ jobs:
       - name: Bump Package Version
         id: bump
         run: |
-          VERSION="1.6.1-${{ github.run_number }}"
+          VERSION="1.7.0-${{ github.run_number }}"
           echo "Using version: $VERSION"
           sed -i '' "s/^Version: .*/Version: ${VERSION}/" control
           echo "package_version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -106,6 +106,19 @@ jobs:
             echo "::error::dylib 不应出现在 TweakInject"
             exit 1
           fi
+          # 微信诊断 target（1.7.0-beta 起）：必须与主 dylib 同目录，且 filter 仅 com.tencent.xin。
+          if ! grep -q 'var/jb/Library/MobileSubstrate/DynamicLibraries/AxsBtCallSpeakerWX.dylib' "$LIST"; then
+            echo "::error::微信诊断 dylib AxsBtCallSpeakerWX.dylib 未安装到 DynamicLibraries"
+            exit 1
+          fi
+          if ! grep -q 'var/jb/Library/MobileSubstrate/DynamicLibraries/AxsBtCallSpeakerWX.plist' "$LIST"; then
+            echo "::error::微信诊断 filter plist 未与 dylib 同目录安装"
+            exit 1
+          fi
+          if grep -q 'var/jb/usr/lib/TweakInject/AxsBtCallSpeakerWX.dylib' "$LIST"; then
+            echo "::error::微信 dylib 不应出现在 TweakInject"
+            exit 1
+          fi
           if ! grep -q 'var/jb/Library/PreferenceLoader/Preferences/AxsBtCallSpeakerPrefs.plist' "$LIST"; then
             echo "::error::PreferenceLoader 入口 plist 缺失"
             exit 1
@@ -119,6 +132,38 @@ jobs:
             exit 1
           fi
           echo "✓ dylib/plist 位于 DynamicLibraries，PreferenceLoader 面板齐全"
+
+      - name: Verify WeChat target filter and linkage
+        run: |
+          set -euo pipefail
+          DEB="$(ls ./packages/*.deb | head -1)"
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          dpkg-deb -x "$DEB" "$WORK"
+          DL="$WORK/var/jb/Library/MobileSubstrate/DynamicLibraries"
+          echo "=== 微信 filter plist ==="
+          plutil -p "$DL/AxsBtCallSpeakerWX.plist" || cat "$DL/AxsBtCallSpeakerWX.plist"
+          if ! grep -q 'com.tencent.xin' "$DL/AxsBtCallSpeakerWX.plist"; then
+            echo "::error::微信 filter 缺少 com.tencent.xin"
+            exit 1
+          fi
+          if grep -q 'com.apple' "$DL/AxsBtCallSpeakerWX.plist"; then
+            echo "::error::微信 filter 不应包含系统进程 Bundle"
+            exit 1
+          fi
+          for D in AxsBtCallSpeaker AxsBtCallSpeakerWX; do
+            echo "=== $D 链接库（不应含 substrate/ellekit/libhooker）==="
+            otool -L "$DL/$D.dylib" | tee "/tmp/$D.libs"
+            if grep -qiE 'CydiaSubstrate|libellekit|libhooker|Substrate' "/tmp/$D.libs"; then
+              echo "::error::$D 强链了 substrate/ellekit，违反 NathanLR 约束"
+              exit 1
+            fi
+            if ! otool -L "$DL/$D.dylib" | grep -q 'AVFAudio'; then
+              echo "::error::$D 未链接 AVFAudio"
+              exit 1
+            fi
+          done
+          echo "✓ 微信 filter 仅 com.tencent.xin，两个 dylib 均无 substrate/ellekit 依赖"
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
