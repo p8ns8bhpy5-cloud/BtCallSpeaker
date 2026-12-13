@@ -72,14 +72,13 @@
 /// 隐藏 PSTableCell 可能使用的全部系统标题 label（运行时安全访问，不依赖私有头）。
 - (void)axs_hideSystemTitleLabels {
     self.textLabel.hidden = YES;
-    for (NSString *selName in @[@"titleTextLabel", @"titleLabel"]) {
+    // PSTableCell modern layout 可能使用 titleTextLabel / titleLabel。
+    // 用 KVC 读取（@try 兜底），避免 performSelector 在 ARC 下的泄漏告警被 CI 当作错误。
+    for (NSString *key in @[@"titleTextLabel", @"titleLabel"]) {
         @try {
-            SEL sel = NSSelectorFromString(selName);
-            if ([self respondsToSelector:sel]) {
-                id obj = [self performSelector:sel];
-                if ([obj isKindOfClass:[UILabel class]]) {
-                    ((UILabel *)obj).hidden = YES;
-                }
+            id obj = [self valueForKey:key];
+            if ([obj isKindOfClass:[UILabel class]]) {
+                ((UILabel *)obj).hidden = YES;
             }
         } @catch (__unused NSException *e) {}
     }
