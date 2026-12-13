@@ -9,6 +9,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *address;
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, copy) NSString *defaultName;
+@property (nonatomic, copy) NSString *deviceType;   // 原生设备类型中文（如“汽车音响/耳机/音箱”），取不到为“蓝牙设备”
 @property (nonatomic, assign) BOOL connected;
 @property (nonatomic, assign) BOOL paired;
 @property (nonatomic, assign) BOOL audioDevice;

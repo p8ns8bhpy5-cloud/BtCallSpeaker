@@ -22,7 +22,7 @@ static NSString *const kAxsTUCallCenterResetNotification = @"TUCallCenterResetCa
 static NSString *const kAxsLogFileName = @"BtCallSpeaker.log";
 
 // 插件版本（与 control / Info.plist / build.yml 保持一致），启动日志打印以便真机核对实际运行版本。
-static NSString *const kAxsVersion = @"1.4.1";
+static NSString *const kAxsVersion = @"1.5.0";
 
 // 面板打开“选择蓝牙设备”页时 post，让常驻 SpringBoard 立即刷新实时连接缓存。
 static NSString *const kAxsRefreshDevicesNotification = @"com.axs.btcallspeaker.refresh-devices";
@@ -30,6 +30,26 @@ static NSString *const kAxsRefreshDevicesNotification = @"com.axs.btcallspeaker.
 // 策略取值
 static NSString *const kAxsPolicySpeaker = @"speaker";
 static NSString *const kAxsPolicyEarpiece = @"earpiece";
+// 第三模式：默认免提（扬声器），贴耳自动切听筒，拿开恢复免提。
+static NSString *const kAxsPolicySpeakerProximity = @"speaker_proximity";
+
+/// 是否为“免提贴耳听筒”组合模式。
+static BOOL axs_isProximityPolicy(NSString *policy) {
+    return [policy isEqualToString:kAxsPolicySpeakerProximity];
+}
+
+/// 组合模式在“未贴耳”时的基础输出策略是免提（扬声器）。
+static NSString *axs_baseRoutePolicy(NSString *policy) {
+    return axs_isProximityPolicy(policy) ? kAxsPolicySpeaker : policy;
+}
+
+/// 日志/诊断用的策略中文名。
+static NSString *axs_policyDisplayName(NSString *policy) {
+    if ([policy isEqualToString:kAxsPolicySpeaker]) return @"免提(扬声器)";
+    if ([policy isEqualToString:kAxsPolicyEarpiece]) return @"听筒";
+    if ([policy isEqualToString:kAxsPolicySpeakerProximity]) return @"免提贴耳听筒";
+    return policy.length ? policy : @"<无>";
+}
 
 // Darwin 通知回调（跨进程）：面板请求刷新设备缓存。
 static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
@@ -233,9 +253,12 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     if ([v isKindOfClass:[NSDictionary class]]) {
         NSMutableDictionary *out = [NSMutableDictionary dictionary];
         [v enumerateKeysAndObjectsUsingBlock:^(id k, id obj, BOOL *stop) {
-            if ([k isKindOfClass:[NSString class]] && [obj isKindOfClass:[NSString class]]) {
-                out[k] = obj;
-            }
+            if (![k isKindOfClass:[NSString class]] || ![obj isKindOfClass:[NSString class]]) return;
+            // 统一规范化 key（去冒号/连字符、转小写），兼容历史版本写入的带分隔符 MAC。
+            NSString *normKey = axs_btcallspeaker_normalizeAddress(k);
+            if (normKey.length == 0) normKey = k;
+            // 同一规范化 key 若有多条历史写法，保留第一条非空策略。
+            if (!out[normKey]) out[normKey] = obj;
         }];
         return out;
     }
@@ -248,10 +271,11 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     if ([v isKindOfClass:[NSDictionary class]]) {
         NSMutableDictionary *out = [NSMutableDictionary dictionary];
         [v enumerateKeysAndObjectsUsingBlock:^(id k, id obj, BOOL *stop) {
-            if ([k isKindOfClass:[NSString class]] && [obj isKindOfClass:[NSString class]] &&
-                [(NSString *)obj length] > 0) {
-                out[k] = obj;
-            }
+            if (![k isKindOfClass:[NSString class]] || ![obj isKindOfClass:[NSString class]] ||
+                [(NSString *)obj length] == 0) return;
+            NSString *normKey = axs_btcallspeaker_normalizeAddress(k);
+            if (normKey.length == 0) normKey = k;
+            if (!out[normKey]) out[normKey] = obj;
         }];
         return out;
     }
@@ -1029,7 +1053,7 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
             self.lockedPolicy = early;
             self.targetPolicy = early;
             [self axs_log:[NSString stringWithFormat:@"接通瞬间锁定策略：%@（%@）",
-                          [early isEqualToString:kAxsPolicySpeaker] ? @"免提(扬声器)" : @"听筒", source]];
+                          axs_policyDisplayName(early), source]];
         }
     } @catch (__unused NSException *e) {}
 
@@ -1090,9 +1114,12 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
         [self axs_log:[NSString stringWithFormat:@"[%@] 自动切换已关闭，跳过。", reason]];
         return;
     }
-    // 贴耳期间由接近传感器接管为听筒，快速重试序列不得把它覆盖回蓝牙策略；
+    // 贴耳期间由接近传感器接管为听筒——但仅当设备策略是“免提贴耳听筒”组合模式时才接管；
+    // 纯免提/纯听筒模式不响应贴耳。快速重试序列不得把贴耳听筒覆盖回蓝牙策略，
     // 仅更新“拿开后要恢复的目标策略”，不立即切换。
-    if (self.proximityMonitoring && self.proximityCovered) {
+    BOOL proximityActive = (self.proximityMonitoring && self.proximityCovered &&
+                            axs_isProximityPolicy(self.lockedPolicy));
+    if (proximityActive) {
         // 已锁定策略时直接沿用，避免贴耳导致蓝牙端口消失、resolve 返回 nil 而丢失恢复目标。
         NSString *resolved = self.lockedPolicy.length ? self.lockedPolicy : [self axs_resolvePolicy];
         if (resolved.length) {
@@ -1100,7 +1127,7 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
             if (!self.lockedPolicy.length) self.lockedPolicy = resolved;
         }
         [self axs_log:[NSString stringWithFormat:@"[%@] 贴耳中，保持听筒；已记录拿开后恢复策略=%@。",
-                      reason, resolved ?: @"<无>"]];
+                      reason, axs_policyDisplayName(resolved)]];
         return;
     }
 
@@ -1113,12 +1140,14 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     if (!self.lockedPolicy.length) {
         self.lockedPolicy = policy;
         [self axs_log:[NSString stringWithFormat:@"[%@] 锁定本轮策略：%@", reason,
-                      [policy isEqualToString:kAxsPolicySpeaker] ? @"免提(扬声器)" : @"听筒"]];
+                      axs_policyDisplayName(policy)]];
     }
     self.targetPolicy = policy;
-    [self axs_log:[NSString stringWithFormat:@"[%@] 应用策略：%@", reason,
-                  [policy isEqualToString:kAxsPolicySpeaker] ? @"免提(扬声器)" : @"听筒"]];
-    [self axs_ensureRouteForPolicy:policy reason:reason];
+    // 组合模式在未贴耳时按基础策略（免提）落地实际路由。
+    NSString *routePolicy = axs_baseRoutePolicy(policy);
+    [self axs_log:[NSString stringWithFormat:@"[%@] 应用策略：%@（实际路由 %@）", reason,
+                  axs_policyDisplayName(policy), axs_policyDisplayName(routePolicy)]];
+    [self axs_ensureRouteForPolicy:routePolicy reason:reason];
 }
 
 #pragma mark - 路由切换：扬声器 / 听筒
@@ -1153,6 +1182,9 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
 /// 直到 AVAudioSession 报告目标端口。
 - (void)axs_ensureRouteForPolicy:(NSString *)policy reason:(NSString *)reason {
     if (!self.callActive || policy.length == 0) return;
+
+    // 防御性归一化：组合模式（speaker_proximity）在非贴耳落地时按基础免提处理。
+    policy = axs_baseRoutePolicy(policy);
 
     // 微信进程：TUCallCenter 蜂窝通道不可用，走进程内 AVAudioSession 强制路由（见专用方法）。
     if ([self axs_isWeChatProcess]) {
@@ -1267,12 +1299,17 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     self.routeGuardTimer = nil;
 }
 
-/// 守护实际应保持的策略：贴耳时强制听筒，拿开后回到本轮锁定/目标策略。
+/// 守护实际应保持的策略：
+/// - 组合模式（免提贴耳听筒）贴耳时强制听筒，未贴耳时回到基础免提；
+/// - 纯免提/纯听筒模式不受贴耳影响，直接返回锁定/目标策略。
 - (NSString *)axs_effectiveGuardPolicy {
-    if (self.proximityMonitoring && self.proximityCovered) return kAxsPolicyEarpiece;
+    NSString *locked = self.lockedPolicy.length ? self.lockedPolicy : self.targetPolicy;
+    if (axs_isProximityPolicy(locked)) {
+        if (self.proximityMonitoring && self.proximityCovered) return kAxsPolicyEarpiece;
+        return kAxsPolicySpeaker; // 未贴耳：组合模式的基础输出是免提
+    }
     // 优先用锁定策略（粘性），避免贴耳/端口抖动期间 targetPolicy 被临时置空。
-    if (self.lockedPolicy.length) return self.lockedPolicy;
-    return self.targetPolicy;
+    return locked;
 }
 
 - (void)axs_routeGuardTick {
@@ -1286,7 +1323,7 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
             self.lockedPolicy = resolved;
             self.targetPolicy = resolved;
             [self axs_log:[NSString stringWithFormat:@"守护补锁策略：%@",
-                          [resolved isEqualToString:kAxsPolicySpeaker] ? @"免提(扬声器)" : @"听筒"]];
+                          axs_policyDisplayName(resolved)]];
         } else {
             return; // 仍无已勾选设备，不干预，继续等下一次 tick / 路由变化。
         }
@@ -1310,8 +1347,10 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     BOOL satisfied = wantSpeaker ? [self axs_isSpeakerOutputActive] : [self axs_isReceiverOutputActive];
     if (satisfied) return;
 
-    // 贴耳切听筒时不受“蓝牙是否连接”限制（用户主动贴耳，必须落到听筒）。
-    BOOL proximityOverride = (self.proximityMonitoring && self.proximityCovered);
+    // 贴耳切听筒时不受“蓝牙是否连接”限制（用户主动贴耳，必须落到听筒）；
+    // 仅组合模式（免提贴耳听筒）的贴耳才构成覆盖，纯免提/纯听筒不响应贴耳。
+    BOOL proximityOverride = (self.proximityMonitoring && self.proximityCovered &&
+                              axs_isProximityPolicy(self.lockedPolicy));
     // 已锁定策略时，即使此刻实时蓝牙端口检测为 NO（HFP 协商/贴耳会让端口短暂消失），
     // 也继续守护到目标路由——策略基于通话前的粘性连接状态锁定，不能因瞬时端口消失而放弃。
     BOOL locked = self.lockedPolicy.length > 0;
@@ -1380,20 +1419,29 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
         covered = [UIDevice currentDevice].proximityState;
     } @catch (__unused NSException *e) {}
     self.proximityCovered = covered;
-    [self axs_log:[NSString stringWithFormat:@"贴耳状态变化：%@", covered ? @"贴耳 → 强制听筒" : @"拿开 → 恢复所选策略"]];
     if (!self.callActive) return;
+
+    // 仅“免提贴耳听筒”组合模式响应接近传感器；纯免提/纯听筒设备不做贴耳切换。
+    NSString *currentPolicy = self.lockedPolicy.length ? self.lockedPolicy : self.targetPolicy;
+    if (!axs_isProximityPolicy(currentPolicy)) {
+        [self axs_log:[NSString stringWithFormat:@"贴耳状态变化：%@，但当前策略为 %@（非组合模式），忽略。",
+                      covered ? @"贴耳" : @"拿开", axs_policyDisplayName(currentPolicy)]];
+        return;
+    }
+
+    [self axs_log:[NSString stringWithFormat:@"贴耳状态变化：%@", covered ? @"贴耳 → 强制听筒" : @"拿开 → 恢复免提"]];
     dispatch_async(dispatch_get_main_queue(), ^{
         if (covered) {
-            // 贴耳：无论蓝牙策略是免提还是听筒，都强制落到内置听筒。
+            // 贴耳：组合模式强制落到内置听筒。
             [self axs_ensureRouteForPolicy:kAxsPolicyEarpiece reason:@"贴耳"];
         } else {
-            // 拿开：恢复本轮锁定/目标策略（speaker 则回免提，earpiece 则保持听筒）。
+            // 拿开：组合模式恢复基础免提（speaker）。
             // 优先 lockedPolicy（粘性），其次 targetPolicy，最后才重新解析（此时蓝牙可能尚未恢复）。
             NSString *policy = self.lockedPolicy.length ? self.lockedPolicy
                               : (self.targetPolicy.length ? self.targetPolicy : [self axs_resolvePolicy]);
             if (policy.length) {
                 if (!self.lockedPolicy.length) self.lockedPolicy = policy;
-                [self axs_ensureRouteForPolicy:policy reason:@"拿开恢复"];
+                [self axs_ensureRouteForPolicy:axs_baseRoutePolicy(policy) reason:@"拿开恢复"];
             } else {
                 [self axs_log:@"拿开恢复：暂无锁定策略且未匹配到蓝牙设备，保持系统默认。"];
             }
@@ -1460,6 +1508,7 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
 /// 微信进程内路由切换：TU 不可用，用 AVAudioSession 类别 + overrideOutputAudioPort 强制。
 - (void)axs_ensureWeChatRouteForPolicy:(NSString *)policy reason:(NSString *)reason {
     if (!self.callActive || policy.length == 0) return;
+    policy = axs_baseRoutePolicy(policy);
     BOOL wantSpeaker = [policy isEqualToString:kAxsPolicySpeaker];
     NSString *tag = wantSpeaker ? @"微信扬声器" : @"微信听筒";
 
