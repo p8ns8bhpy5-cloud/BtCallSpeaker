@@ -1,14 +1,21 @@
 #pragma once
 
-#import <Preferences/PSListController.h>
+#import <Preferences/PSViewController.h>
 
 /// PreferenceLoader 入口控制器（PreferenceLoader plist 的 detail 指向本类，
-/// isController=true）。PreferenceLoader 的 controllerForSpecifier: 强制要求
-/// detail 是 PSViewController 子类（PSListController 即其子类），否则返回 nil
-/// 并在 setRootController:/setParentController: 处崩溃，因此不能改成纯 UITableViewController。
+/// isController=true）。
 ///
-/// 本类只做薄容器：提供非空 specifiers（PSListController 生命周期依赖它，
-/// v1.5.0-16 空壳未加载 specifiers 导致“打开就闪退”），隐藏自带 tableView，
-/// 把仿系统蓝牙的全部 UI 交给 AxsBtCallSpeakerHomeViewController（UITableViewController）承载。
-@interface AxsBtCallSpeakerRootListController : PSListController
+/// 基类必须是 PSViewController 子类：PreferenceLoader 的
+/// controllerForSpecifier: 会校验 detailClass isSubclassOfClass:PSViewController，
+/// 否则返回 nil 并在 setRootController:/setParentController: 处崩溃，
+/// 因此不能改成纯 UIViewController / UITableViewController。
+///
+/// v1.5.2 关键修复：不再继承 PSListController。PSListController 的 self.view
+/// 本身就是它的 UITableView（头文件 @property UITableView *view），v1.5.0/v1.5.1
+/// 把另一个 UITableViewController 的 tableView 作为子视图 addSubview 到 self.view，
+/// 形成两个 UITableView 嵌套，在 iOS 17 设置进程里会原生崩溃（@try 无法捕获
+/// EXC_BAD_ACCESS）。改为 PSViewController（普通 UIViewController，self.view 是
+/// 普通 UIView）后，由本类自持一个独立的 InsetGrouped UITableView 铺满，
+/// 数据源/代理都由本类实现，彻底消除嵌套。
+@interface AxsBtCallSpeakerRootListController : PSViewController
 @end
