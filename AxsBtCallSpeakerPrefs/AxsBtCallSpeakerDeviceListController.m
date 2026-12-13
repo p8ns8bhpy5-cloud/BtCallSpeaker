@@ -1,7 +1,5 @@
 #import "AxsBtCallSpeakerDeviceListController.h"
 #import "AxsBtCallSpeakerDeviceEnumerator.h"
-#import "AxsBtCallSpeakerDeviceDetailController.h"
-#import "AxsBtCallSpeakerGearIcon.h"
 #import "AxsBtCallSpeakerPreferences.h"
 #import "AxsBtCallSpeakerAddress.h"
 #import "AxsBtCallSpeakerDeviceStore.h"
@@ -9,7 +7,6 @@
 
 static NSString *const kAxsPolicySpeaker = @"speaker";
 static NSString *const kAxsPolicyEarpiece = @"earpiece";
-static NSString *const kAxsPolicySpeakerProximity = @"speaker_proximity";
 
 #pragma mark - 设备行 Cell（仿系统蓝牙：左侧名称，右侧状态 + 蓝色 ⓘ 按钮）
 
@@ -41,12 +38,11 @@ static NSString *const kAxsPolicySpeakerProximity = @"speaker_proximity";
         _statusLabel.numberOfLines = 1;
         [self.contentView addSubview:_statusLabel];
 
-        // 右侧“设置”按钮：仿系统蓝牙的蓝色波浪齿轮（CoreGraphics 矢量绘制，透明底）。
-        _infoButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        UIImage *gearImg = [[AxsBtCallSpeakerGearIcon axs_gearImageWithSize:28]
-                            imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
-        [_infoButton setImage:gearImg forState:UIControlStateNormal];
-        _infoButton.imageView.contentMode = UIViewContentModeScaleAspectFit;
+        _infoButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIImage *infoImg = [UIImage systemImageNamed:@"info.circle"];
+        [_infoButton setImage:infoImg forState:UIControlStateNormal];
+        _infoButton.tintColor = [UIColor systemBlueColor];
+        _infoButton.contentMode = UIViewContentModeScaleAspectFit;
         [_infoButton addTarget:self action:@selector(axs_infoTapped) forControlEvents:UIControlEventTouchUpInside];
         [self.contentView addSubview:_infoButton];
     }
@@ -60,12 +56,9 @@ static NSString *const kAxsPolicySpeakerProximity = @"speaker_proximity";
 - (void)axs_configureWithDevice:(AxsBtCallSpeakerDeviceInfo *)d policy:(NSString *)policy {
     self.nameLabel.text = d.name.length ? d.name : @"未知蓝牙设备";
 
-    // 右侧状态：已设策略优先显示策略（蓝=免提/免提贴耳 / 绿=听筒），否则显示连接状态（绿=已连接 / 灰=未连接）。
+    // 右侧状态：已设策略优先显示策略（蓝=免提 / 绿=听筒），否则显示连接状态（绿=已连接 / 灰=未连接）。
     if ([policy isEqualToString:kAxsPolicySpeaker]) {
         self.statusLabel.text = @"来电免提";
-        self.statusLabel.textColor = [UIColor systemBlueColor];
-    } else if ([policy isEqualToString:kAxsPolicySpeakerProximity]) {
-        self.statusLabel.text = @"免提贴耳";
         self.statusLabel.textColor = [UIColor systemBlueColor];
     } else if ([policy isEqualToString:kAxsPolicyEarpiece]) {
         self.statusLabel.text = @"来电听筒";
@@ -118,15 +111,10 @@ static NSString *const kAxsPolicySpeakerProximity = @"speaker_proximity";
 
 @implementation AxsBtCallSpeakerDeviceListController
 
-- (instancetype)init {
-    // 用 InsetGrouped 样式初始化（标准 UITableViewController 写法），
-    // 不在 viewDidLoad 里替换 self.tableView，避免 iOS17 下替换 tableView 的布局不确定性。
-    return [super initWithStyle:UITableViewStyleInsetGrouped];
-}
-
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"选择蓝牙设备";
+    self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
     self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -316,22 +304,20 @@ static NSString *const kAxsPolicySpeakerProximity = @"speaker_proximity";
 
 - (void)axs_updateSummary {
     NSUInteger selected = self.policies.count;
-    NSUInteger online = 0, speaker = 0, earpiece = 0, proximity = 0;
+    NSUInteger online = 0, speaker = 0, earpiece = 0;
     for (AxsBtCallSpeakerDeviceInfo *d in self.devices) {
         if (d.connected) online++;
         NSString *p = self.policies[d.address];
         if ([p isEqualToString:kAxsPolicySpeaker]) speaker++;
         else if ([p isEqualToString:kAxsPolicyEarpiece]) earpiece++;
-        else if ([p isEqualToString:kAxsPolicySpeakerProximity]) proximity++;
     }
     if (self.devices.count == 0) {
         self.footerSummary = @"正在读取系统蓝牙配对记录…";
     } else {
         self.footerSummary = [NSString stringWithFormat:
-            @"共 %lu 台 · 在线 %lu 台 · 已设置 %lu 台（免提 %lu / 听筒 %lu / 贴耳 %lu）。点设备或右侧齿轮设置连接后的通话方式。",
+            @"共 %lu 台 · 在线 %lu 台 · 已选 %lu 台（免提 %lu / 听筒 %lu）。点设备或右侧 ⓘ 设置连接后的通话方式。",
             (unsigned long)self.devices.count, (unsigned long)online,
-            (unsigned long)selected, (unsigned long)speaker,
-            (unsigned long)earpiece, (unsigned long)proximity];
+            (unsigned long)selected, (unsigned long)speaker, (unsigned long)earpiece];
     }
 }
 
@@ -371,24 +357,40 @@ static NSString *const kAxsPolicySpeakerProximity = @"speaker_proximity";
     [self axs_presentPolicySheetForDevice:d];
 }
 
-/// 点整行或右侧齿轮：进入该设备的三模式详情页（免提 / 听筒 / 免提贴耳听筒）。
-/// 详情页是独立 push 的 UITableViewController（与本页同类，真机验证可正常打开），
-/// 不使用 PSLinkListCell 自动 push，规避 iOS17 设置进程的子列表闪退。
+/// 统一的策略选择弹窗（点整行或右侧 ⓘ 都走这里）。
 - (void)axs_presentPolicySheetForDevice:(AxsBtCallSpeakerDeviceInfo *)d {
     if (!d) return;
     [AxsBtCallSpeakerUI axs_hapticLight];
-    NSString *policy = self.policies[d.address];
-    __weak typeof(self) weakSelf = self;
-    AxsBtCallSpeakerDeviceDetailController *vc =
-        [[AxsBtCallSpeakerDeviceDetailController alloc] initWithDevice:d
-                                                               policy:policy
-                                                            onChanged:^(NSString *changedPolicy) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        [strongSelf axs_reload];
-        [strongSelf.tableView reloadData];
-    }];
-    [self.navigationController pushViewController:vc animated:YES];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:d.name.length ? d.name : d.address
+                                                                   message:@"该设备连接时，来电接通后的音频方式"
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self.view;
+        sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds),
+                                                                   CGRectGetMidY(self.view.bounds), 1, 1);
+        sheet.popoverPresentationController.permittedArrowDirections = 0;
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"来电免提（手机扬声器）"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        [AxsBtCallSpeakerUI axs_hapticSuccess];
+        [self axs_setPolicy:kAxsPolicySpeaker forAddress:d.address];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"来电听筒（手机听筒）"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        [AxsBtCallSpeakerUI axs_hapticSuccess];
+        [self axs_setPolicy:kAxsPolicyEarpiece forAddress:d.address];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"不使用此设备"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *a) {
+        [AxsBtCallSpeakerUI axs_hapticWarning];
+        [self axs_setPolicy:nil forAddress:d.address];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)axs_setPolicy:(NSString *)policy forAddress:(NSString *)address {

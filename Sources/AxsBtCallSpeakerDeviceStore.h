@@ -170,15 +170,6 @@ static inline void axs_btcs_collectDevices(id obj,
                 ]);
                 dev[kAxsBtcsDeviceConnected] = @NO;
                 dev[kAxsBtcsDevicePlistConnected] = @(plistConnected);
-                // 设备类型：系统蓝牙 plist 可能用 DeviceType/MajorDeviceClass/ServiceClass 等键记录，
-                // 原样保留，由面板枚举器统一映射成中文（如“汽车音响/耳机/音箱”）。
-                NSString *rawType = axs_btcs_firstString(dict, @[
-                    @"DeviceType", @"deviceType", @"Type", @"type",
-                    @"DeviceClass", @"deviceClass", @"MajorDeviceClass", @"majorDeviceClass",
-                    @"MinorDeviceClass", @"minorDeviceClass", @"ServiceClass", @"serviceClass",
-                    @"ProductType", @"productType", @"DeviceCategory", @"deviceCategory"
-                ]);
-                if (rawType.length) dev[@"rawDeviceType"] = rawType;
                 dev[kAxsBtcsDeviceSource] = source;
                 [out addObject:dev];
             }
@@ -310,16 +301,6 @@ static inline NSArray<NSDictionary *> *axs_btcs_mergeDeviceSources(NSArray<NSArr
                 if ([d[kAxsBtcsDeviceDefaultName] isKindOfClass:[NSString class]])
                     m[kAxsBtcsDeviceDefaultName] = d[kAxsBtcsDeviceDefaultName];
             }
-            // 设备类型原始值：首个来源缺失时用后续来源补全（BM 对象 / 系统 plist / 缓存）。
-            if (![m[@"rawDeviceType"] isKindOfClass:[NSString class]] ||
-                [(NSString *)m[@"rawDeviceType"] length] == 0) {
-                if ([d[@"rawDeviceType"] isKindOfClass:[NSString class]] &&
-                    [(NSString *)d[@"rawDeviceType"] length]) {
-                    m[@"rawDeviceType"] = d[@"rawDeviceType"];
-                }
-            }
-            // 音频设备标记取或。
-            if ([d[@"audioDevice"] boolValue]) m[@"audioDevice"] = @YES;
             // 状态取或（仅实时来源 BM/缓存会置 YES；plist 来源的 connected 已强制为 NO）。
             if ([d[kAxsBtcsDevicePaired] boolValue]) m[kAxsBtcsDevicePaired] = @YES;
             if ([d[kAxsBtcsDeviceConnected] boolValue]) m[kAxsBtcsDeviceConnected] = @YES;

@@ -101,7 +101,6 @@ static void axs_btcs_prefsLog(NSString *message) {
 
     NSString *address = nil;
     NSString *name = nil;
-    NSString *rawType = nil;
     BOOL connected = NO, paired = NO, audio = NO;
 
     if ([device isKindOfClass:[NSDictionary class]]) {
@@ -110,10 +109,6 @@ static void axs_btcs_prefsLog(NSString *message) {
         name = axs_btcs_firstString(dict, @[@"Name", @"DeviceName", @"DisplayName", @"name"]);
         connected = axs_btcs_firstBool(dict, @[@"Connected", @"connected"]);
         paired = axs_btcs_firstBool(dict, @[@"Paired", @"paired"]);
-        rawType = axs_btcs_firstString(dict, @[@"DeviceType", @"deviceType", @"Type", @"type",
-                                                @"DeviceClass", @"deviceClass", @"MajorDeviceClass",
-                                                @"majorDeviceClass", @"ProductType", @"productType",
-                                                @"ServiceClass", @"serviceClass"]);
     } else {
         @try {
             if ([device respondsToSelector:@selector(address)]) {
@@ -131,20 +126,6 @@ static void axs_btcs_prefsLog(NSString *message) {
             if ([device respondsToSelector:@selector(isAppleAudioDevice)]) {
                 audio = ((BOOL (*)(id, SEL))objc_msgSend)(device, @selector(isAppleAudioDevice));
             }
-            // 设备类型：不同 iOS 版本 selector 名不同，逐个宽松探测（字符串或 NSNumber 都转成字符串）。
-            NSArray<NSString *> *typeSels = @[@"deviceType", @"type", @"deviceClass",
-                                               @"majorDeviceClass", @"productType", @"deviceCategory"];
-            for (NSString *selName in typeSels) {
-                SEL sel = NSSelectorFromString(selName);
-                if (![device respondsToSelector:sel]) continue;
-                id val = ((id (*)(id, SEL))objc_msgSend)(device, sel);
-                if ([val isKindOfClass:[NSString class]] && [(NSString *)val length]) {
-                    rawType = val; break;
-                }
-                if ([val isKindOfClass:[NSNumber class]]) {
-                    rawType = [(NSNumber *)val stringValue]; break;
-                }
-            }
         } @catch (__unused NSException *e) {}
     }
 
@@ -159,87 +140,8 @@ static void axs_btcs_prefsLog(NSString *message) {
     d[kAxsBtcsDeviceConnected] = @(connected);
     d[kAxsBtcsDevicePaired] = @(paired);
     if (audio) d[@"audioDevice"] = @YES;
-    if (rawType.length) d[@"rawDeviceType"] = rawType;
     d[kAxsBtcsDeviceSource] = @"BluetoothManager";
     return d;
-}
-
-#pragma mark - 设备类型中文映射（对齐系统“设置→蓝牙→设备类型”）
-
-/// 把 BluetoothManager / 系统 plist 里的原始类型（字符串或 CoD 数字）映射成中文类别。
-/// 识别不到时返回 nil，由调用方兜底为“蓝牙设备”。
-static NSString *axs_btcs_localizedDeviceType(NSString *raw, BOOL audioDevice) {
-    if (![raw isKindOfClass:[NSString class]] || raw.length == 0) {
-        return audioDevice ? @"耳机" : nil;
-    }
-    NSString *s = raw.lowercaseString;
-
-    // 1) 明确的中文/英文关键词。
-    if ([s containsString:@"car"] || [s containsString:@"auto"] || [s containsString:@"handsfree"] ||
-        [s containsString:@"hands-free"] || [s containsString:@"car audio"] || [s containsString:@"car kit"] ||
-        [s containsString:@"carkit"] || [s containsString:@"车载"] || [s containsString:@"汽车"])
-        return @"汽车音响";
-    if ([s containsString:@"headphone"] || [s containsString:@"headset"] || [s containsString:@"earbud"] ||
-        [s containsString:@"earphone"] || [s containsString:@"airpods"] || [s containsString:@"buds"] ||
-        [s containsString:@"耳机"] || [s containsString:@"耳塞"])
-        return @"耳机";
-    if ([s containsString:@"speaker"] || [s containsString:@"soundbar"] || [s containsString:@"音箱"] ||
-        [s containsString:@"音响"] || [s containsString:@"扬声器"])
-        return @"音箱";
-    if ([s containsString:@"watch"] || [s containsString:@"band"] || [s containsString:@"手环"] ||
-        [s containsString:@"手表"])
-        return @"手表";
-    if ([s containsString:@"keyboard"] || [s containsString:@"键盘"])
-        return @"键盘";
-    if ([s containsString:@"mouse"] || [s containsString:@"鼠标"])
-        return @"鼠标";
-    if ([s containsString:@"phone"] || [s containsString:@"mobile"] || [s containsString:@"手机"])
-        return @"手机";
-    if ([s containsString:@"computer"] || [s containsString:@"laptop"] || [s containsString:@"mac"] ||
-        [s containsString:@"pc"] || [s containsString:@"电脑"])
-        return @"电脑";
-    if ([s containsString:@"tablet"] || [s containsString:@"ipad"] || [s containsString:@"平板"])
-        return @"平板";
-    if ([s containsString:@"remote"] || [s containsString:@"遥控器"])
-        return @"遥控器";
-    if ([s containsString:@"gamepad"] || [s containsString:@"controller"] || [s containsString:@"游戏"])
-        return @"游戏手柄";
-
-    // 2) 纯数字：蓝牙 CoD（Class of Device）。高 8 位为 Major Device Class。
-    //    常见：0x04 音频/视频（含耳机/车载/音箱），0x02 电话，0x01 电脑，0x05 外设，0x06 影像，0x07 可穿戴。
-    NSScanner *scanner = [NSScanner scannerWithString:s];
-    unsigned int cod = 0;
-    if ([s hasPrefix:@"0x"]) {
-        unsigned int hex = 0;
-        if ([scanner scanHexInt:&hex]) cod = hex;
-    } else if ([scanner scanInt:(int *)&cod]) {
-        // 十进制
-    }
-    if (cod > 0) {
-        NSUInteger major = (cod >> 8) & 0x1F;
-        NSUInteger minor = (cod >> 2) & 0x3F;
-        switch (major) {
-            case 0x04: { // Audio/Video
-                // minor: 0x01 可穿戴耳机, 0x02 免提, 0x04 车载音频, 0x05 音箱, 0x06 耳机, 0x07 便携音频
-                if (minor == 0x04 || minor == 0x02) return @"汽车音响";
-                if (minor == 0x05 || minor == 0x07) return @"音箱";
-                return @"耳机";
-            }
-            case 0x02: return @"手机";
-            case 0x01: return @"电脑";
-            case 0x05: // Peripheral
-                if (minor == 0x10 || minor == 0x11) return @"键盘";
-                if (minor == 0x20 || minor == 0x21 || minor == 0x22) return @"鼠标";
-                return @"外设";
-            case 0x07: return @"手表";
-            case 0x06: return @"影像设备";
-            default: break;
-        }
-    }
-
-    // 3) 兜底：若原始值本身是可读中文/英文短词，直接展示；否则音频设备归为耳机。
-    if (raw.length <= 12 && ![raw containsString:@" "]) return raw;
-    return audioDevice ? @"耳机" : nil;
 }
 
 + (NSArray<NSDictionary *> *)axs_devicesFromSelector:(SEL)sel {
@@ -472,12 +374,6 @@ static NSString *axs_btcs_localizedDeviceType(NSString *raw, BOOL audioDevice) {
         info.paired = [d[kAxsBtcsDevicePaired] boolValue];
         info.audioDevice = [d[@"audioDevice"] boolValue];
         info.source = [d[kAxsBtcsDeviceSource] isKindOfClass:[NSString class]] ? d[kAxsBtcsDeviceSource] : @"";
-
-        // 设备类型：优先用合并后的原始类型映射；取不到时按音频设备标记兜底；最终仍无则“蓝牙设备”。
-        NSString *rawType = [d[@"rawDeviceType"] isKindOfClass:[NSString class]] ? d[@"rawDeviceType"] : nil;
-        NSString *localized = axs_btcs_localizedDeviceType(rawType, info.audioDevice);
-        info.deviceType = localized.length ? localized : @"蓝牙设备";
-
         [result addObject:info];
 
         // plist 历史 Connected 原始值仅用于诊断，帮助确认“误显示已连接”是否来自历史残留。

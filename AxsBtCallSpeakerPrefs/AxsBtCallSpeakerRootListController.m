@@ -8,52 +8,6 @@
 #import <Preferences/PSSpecifier.h>
 #import <UIKit/UIKit.h>
 
-static NSString *const kAxsPanelVersion = @"1.5.3";
-
-#pragma mark - 面板诊断日志（与 DeviceEnumerator 写同一个 prefs.log，每次落盘）
-
-static NSString *axs_panelLogPath(void) {
-    NSString *home = NSHomeDirectory();
-    NSArray<NSString *> *candidates = @[
-        @"/var/mobile/Library/BtCallSpeaker.prefs.log",
-        @"/var/mobile/Media/BtCallSpeaker.prefs.log",
-        @"/var/mobile/BtCallSpeaker.prefs.log",
-        [home stringByAppendingPathComponent:@"Documents/BtCallSpeaker.prefs.log"],
-        [home stringByAppendingPathComponent:@"tmp/BtCallSpeaker.prefs.log"],
-    ];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    for (NSString *path in candidates) {
-        @try {
-            NSString *dir = [path stringByDeletingLastPathComponent];
-            [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-            if (![fm fileExistsAtPath:path]) {
-                if (![[NSData data] writeToFile:path options:NSDataWritingAtomic error:nil]) continue;
-            }
-            NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
-            if (h) { [h closeFile]; return path; }
-        } @catch (__unused NSException *e) {}
-    }
-    return nil;
-}
-
-static void axs_panelLog(NSString *message) {
-    if (message.length == 0) return;
-    NSString *path = axs_panelLogPath();
-    if (path.length == 0) return;
-    NSString *line = [NSString stringWithFormat:@"[%@][Preferences][v%@] %@\n",
-                      [NSDateFormatter localizedStringFromDate:[NSDate date]
-                                                     dateStyle:NSDateFormatterNoStyle
-                                                     timeStyle:NSDateFormatterMediumStyle],
-                      kAxsPanelVersion, message];
-    @try {
-        NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
-        [h seekToEndOfFile];
-        [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-        [h synchronizeFile];
-        [h closeFile];
-    } @catch (__unused NSException *e) {}
-}
-
 #pragma mark - 顶部品牌头部（图标 + 名称 + 实时状态卡片）
 
 @interface AxsBtCallSpeakerHeaderView : UIView
@@ -229,35 +183,19 @@ static void axs_panelLog(NSString *message) {
 
 @implementation AxsBtCallSpeakerRootListController
 
-+ (void)load {
-    axs_panelLog(@"+load 类已加载（bundle 已被 PreferenceLoader 加载，v1.5.3 稳定骨架）");
-}
-
-+ (void)initialize {
-    if (self == [AxsBtCallSpeakerRootListController class]) {
-        axs_panelLog(@"+initialize 入口类首次收到消息");
-    }
-}
-
 - (NSMutableArray *)specifiers {
     if (!_specifiers) {
-        axs_panelLog(@"specifiers getter 首次构建（loadSpecifiersFromPlistName）");
         _specifiers = [[self loadSpecifiersFromPlistName:@"AxsBtCallSpeakerRoot" target:self] mutableCopy];
         [self axs_btcs_refreshDynamicTitles];
-        axs_panelLog([NSString stringWithFormat:@"specifiers 构建完成，%lu 项",
-                      (unsigned long)_specifiers.count]);
     }
     return _specifiers;
 }
 
 - (void)viewDidLoad {
-    axs_panelLog(@"viewDidLoad 进入");
     [super viewDidLoad];
     self.title = @"蓝牙通话免提";
     self.navigationItem.title = @"蓝牙通话免提";
     [self axs_installHeaderOnce];
-    axs_panelLog([NSString stringWithFormat:@"viewDidLoad 完成，tableView=%@",
-                  NSStringFromClass([self.tableView class])]);
 }
 
 /// 一次性安装顶部头部：只在 viewDidLoad 执行，避免在 viewDidLayoutSubviews 反复回写 tableHeaderView
@@ -283,19 +221,16 @@ static void axs_panelLog(NSString *message) {
 }
 
 - (void)viewWillAppear:(BOOL)animated {
-    axs_panelLog(@"viewWillAppear 进入");
     [super viewWillAppear:animated];
     [self axs_installHeaderOnce];
     [self axs_btcs_refreshDynamicTitles];
     [self reloadSpecifiers];
     [self axs_refreshHeader];
     [self axs_startHeaderTimer];
-    axs_panelLog(@"viewWillAppear 完成");
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    axs_panelLog(@"viewDidAppear");
     // 首次布局完成后，若宽度从 0 变为实际值，仅校正一次 header 宽度（不重复 set tableHeaderView）。
     [self axs_syncHeaderWidthOnce];
 }
@@ -326,7 +261,6 @@ static void axs_panelLog(NSString *message) {
 
 - (void)dealloc {
     [self axs_stopHeaderTimer];
-    axs_panelLog(@"dealloc");
 }
 
 #pragma mark - 顶部状态卡片实时刷新
@@ -426,21 +360,18 @@ static void axs_panelLog(NSString *message) {
 #pragma mark - Actions
 
 - (void)axs_btcs_openDevices:(PSSpecifier *)spec {
-    axs_panelLog(@"action: 打开设备列表页");
     [AxsBtCallSpeakerUI axs_hapticLight];
     AxsBtCallSpeakerDeviceListController *vc = [[AxsBtCallSpeakerDeviceListController alloc] init];
     [self.navigationController pushViewController:vc animated:YES];
 }
 
 - (void)axs_btcs_openLog:(PSSpecifier *)spec {
-    axs_panelLog(@"action: 打开运行日志页");
     [AxsBtCallSpeakerUI axs_hapticLight];
     AxsBtCallSpeakerLogViewController *vc = [[AxsBtCallSpeakerLogViewController alloc] init];
     [self.navigationController pushViewController:vc animated:YES];
 }
 
 - (void)axs_btcs_openFilza:(PSSpecifier *)spec {
-    axs_panelLog(@"action: 打开 Filza");
     [AxsBtCallSpeakerUI axs_hapticLight];
     NSString *path = @"/var/mobile/Library/BtCallSpeaker.log";
     NSString *relative = [path hasPrefix:@"/"] ? [path substringFromIndex:1] : path;
