@@ -27,7 +27,7 @@
 			<true/>
 		</dict>
 
-		<!-- 第二组：我的设备。header 左侧“我的设备”、右侧“已设置 X 台”由控制器动态叠加；设备行运行时插入到本组之后。 -->
+		<!-- 第二组：设备列表。label 仅为首次加载占位，控制器 rebuild 时会直接把该 section 标题更新为“已设置 X 台”；设备行运行时插入到本组之后。 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>

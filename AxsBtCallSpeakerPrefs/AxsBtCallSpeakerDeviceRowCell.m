@@ -3,7 +3,6 @@
 #import <UIKit/UIKit.h>
 
 @interface AxsBtCallSpeakerDeviceRowCell ()
-@property (nonatomic, strong) UILabel *axs_nameLabel;
 @property (nonatomic, strong) UILabel *axs_statusLabel;
 @property (nonatomic, strong) UIButton *axs_infoButton;
 @end
@@ -19,24 +18,15 @@
     if (self) {
         // 整行可点（由控制器重写 didSelectRowAtIndexPath 接管）；ⓘ 按钮单独消费点击。
         self.selectionStyle = UITableViewCellSelectionStyleDefault;
-        // 不手动设置 cell/contentView 背景：交给 PSTableCell + 系统卡片背景管理，
-        // 与真机验证稳定的 YinCamera 自定义 cell 一致，避免 clearColor 把白色卡片背景弄透明。
 
-        // 关键：隐藏 PSTableCell 自带标题 label（textLabel / titleTextLabel / titleLabel），
-        // 改用完全自控的 axs_nameLabel。避免 PS 在 refresh 时覆盖字体，或 modern layout
-        // 下双标题 label 重叠造成“字偏大/发粗”。
-        [self axs_hideSystemTitleLabels];
+        // 设备名直接复用 PSTableCell 自带的 textLabel：
+        // 字体/字重/颜色全部交给 Preferences 原生布局（与“启动”等系统行完全一致），
+        // 不新建 label、不手动设字号、不隐藏系统标题——彻底避免 iOS17 现代布局下
+        // titleTextLabel 与自建 label 重叠导致的“字偏大/发粗”。
+        self.textLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        self.textLabel.numberOfLines = 1;
 
-        // 设备名：固定 17pt regular（按真机系统蓝牙截图量得，与原生一致）。
-        _axs_nameLabel = [[UILabel alloc] init];
-        _axs_nameLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightRegular];
-        _axs_nameLabel.textColor = [UIColor labelColor];
-        _axs_nameLabel.numberOfLines = 1;
-        _axs_nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        _axs_nameLabel.backgroundColor = [UIColor clearColor];
-        [self.contentView addSubview:_axs_nameLabel];
-
-        // 状态：15pt 原生灰（对应系统蓝牙“未连接”的字号/颜色）。
+        // 状态：15pt 原生灰（对应系统蓝牙“未连接/已连接”的字号/颜色）。
         _axs_statusLabel = [[UILabel alloc] init];
         _axs_statusLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightRegular];
         _axs_statusLabel.textColor = [UIColor secondaryLabelColor];
@@ -52,7 +42,6 @@
             infoImg = [UIImage systemImageNamed:@"info.circle"];
         }
         if (!infoImg) {
-            // 兜底：用系统内置 info 图标（iOS 17 实际走 SF Symbol，此分支仅为防御）。
             infoImg = [UIImage imageNamed:@"info"];
         }
         [_axs_infoButton setImage:infoImg forState:UIControlStateNormal];
@@ -69,42 +58,27 @@
     return self;
 }
 
-/// 隐藏 PSTableCell 可能使用的全部系统标题 label（运行时安全访问，不依赖私有头）。
-- (void)axs_hideSystemTitleLabels {
-    self.textLabel.hidden = YES;
-    // PSTableCell modern layout 可能使用 titleTextLabel / titleLabel。
-    // 用 KVC 读取（@try 兜底），避免 performSelector 在 ARC 下的泄漏告警被 CI 当作错误。
-    for (NSString *key in @[@"titleTextLabel", @"titleLabel"]) {
-        @try {
-            id obj = [self valueForKey:key];
-            if ([obj isKindOfClass:[UILabel class]]) {
-                ((UILabel *)obj).hidden = YES;
-            }
-        } @catch (__unused NSException *e) {}
-    }
-}
-
 - (void)refreshCellContentsWithSpecifier:(PSSpecifier *)specifier {
     [super refreshCellContentsWithSpecifier:specifier];
-    // super 可能重新显示/配置系统标题 label，每次刷新都再次隐藏，确保只有自控 label 可见。
-    [self axs_hideSystemTitleLabels];
+    // super 会按 specifier 重新配置 textLabel 文本/字体，这里只同步右侧状态。
     [self axs_refreshFromSpecifier:specifier];
 }
 
 - (void)prepareForReuse {
     [super prepareForReuse];
     self.onInfoTapped = nil;
-    [self axs_hideSystemTitleLabels];
 }
 
 - (void)axs_refreshFromSpecifier:(PSSpecifier *)specifier {
     if (![specifier isKindOfClass:[PSSpecifier class]]) return;
 
+    // 设备名交给系统 textLabel（PS 已在 refresh 时用 specifier.name 填充）；
+    // 这里仅在极端情况下兜底，保证文本一定存在。
     NSString *name = [specifier propertyForKey:@"axs_name"];
     if ([name isKindOfClass:[NSString class]] && name.length) {
-        self.axs_nameLabel.text = name;
-    } else {
-        self.axs_nameLabel.text = specifier.name ?: @"";
+        self.textLabel.text = name;
+    } else if (!self.textLabel.text.length) {
+        self.textLabel.text = specifier.name ?: @"";
     }
 
     NSString *status = [specifier propertyForKey:@"axs_status"];
@@ -149,10 +123,10 @@
                                            (h - statusH) / 2.0,
                                            statusW, statusH);
 
-    // 设备名占据左侧到状态文字之间；自控 label 垂直铺满，文字默认垂直居中。
+    // 设备名（系统 textLabel）占据左侧到状态文字之间；垂直铺满，文字默认垂直居中。
     CGFloat textX = side;
     CGFloat textW = w - textX - statusRight - statusW - gap;
-    self.axs_nameLabel.frame = CGRectMake(textX, 0, MAX(textW, 40.0), h);
+    self.textLabel.frame = CGRectMake(textX, 0, MAX(textW, 40.0), h);
 }
 
 @end
