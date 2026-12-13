@@ -39,11 +39,13 @@ static NSString *const kAxsDetailSpeakerProximity = @"speaker_proximity";
 #pragma mark - Table
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 2;
+    return 3;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 1 : 3;
+    if (section == 0) return 1;  // 设备类型
+    if (section == 1) return 3;  // 三种通话方式
+    return 1;                     // 清除此设备设置
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -74,6 +76,15 @@ static NSString *const kAxsDetailSpeakerProximity = @"speaker_proximity";
         return cell;
     }
 
+    if (indexPath.section == 2) {
+        // 清除该设备的策略（等价于旧版“不使用此设备”）。
+        cell.textLabel.text = @"清除此设备设置";
+        cell.textLabel.textColor = [UIColor systemRedColor];
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        return cell;
+    }
+
     NSArray<NSDictionary *> *options = @[
         @{@"value": kAxsDetailSpeaker, @"title": @"免提"},
         @{@"value": kAxsDetailEarpiece, @"title": @"听筒"},
@@ -91,6 +102,16 @@ static NSString *const kAxsDetailSpeakerProximity = @"speaker_proximity";
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+
+    if (indexPath.section == 2) {
+        // 清除该设备策略并返回列表（axs_savePolicy:nil 内部会回调 onChanged 刷新列表）。
+        [AxsBtCallSpeakerUI axs_hapticWarning];
+        self.policy = nil;
+        [self axs_savePolicy:nil];
+        [self.navigationController popViewControllerAnimated:YES];
+        return;
+    }
+
     if (indexPath.section != 1) return;
 
     NSArray<NSString *> *values = @[kAxsDetailSpeaker, kAxsDetailEarpiece, kAxsDetailSpeakerProximity];

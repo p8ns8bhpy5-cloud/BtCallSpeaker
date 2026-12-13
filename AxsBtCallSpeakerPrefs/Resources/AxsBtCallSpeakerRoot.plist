@@ -7,21 +7,84 @@
 	<key>items</key>
 	<array>
 
-		<!--
-		  本 plist 仅作为 PreferenceLoader 入口控制器 AxsBtCallSpeakerRootListController
-		  （PSListController 子类）的 specifier 骨架：PSListController 生命周期依赖非空
-		  specifiers，缺少它会在打开设置面板时闪退（v1.5.0-16 即此问题）。
-		  真实界面（总开关 + 我的设备 + 三模式详情）全部由
-		  AxsBtCallSpeakerHomeViewController（UITableViewController）子控制器承载，
-		  因此这里只保留一个分组与静态版本行，不放任何 action / 开关，避免悬空 selector。
-		-->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>蓝牙通话免提</string>
+			<string>功能开关</string>
 			<key>footerText</key>
-			<string>蓝牙通话免提：为指定蓝牙设备设置来电接通后的音频路由（免提 / 听筒 / 免提贴耳听筒）。</string>
+			<string>开启后，仅当下方勾选的蓝牙设备连接时，来电接通才会按所选方式切换音频；未勾选设备或未连蓝牙时保持系统默认。贴耳时自动切到听筒，拿开后恢复所选方式。蜂窝通话与微信语音/视频通话（经系统通话通道）均适用。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>启用蓝牙通话免提</string>
+			<key>key</key>
+			<string>enabled</string>
+			<key>defaults</key>
+			<string>com.axs.btcallspeaker</string>
+			<key>default</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>接通后自动切换</string>
+			<key>key</key>
+			<string>autoRoute</string>
+			<key>defaults</key>
+			<string>com.axs.btcallspeaker</string>
+			<key>default</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>贴耳自动切听筒</string>
+			<key>key</key>
+			<string>proximityToEarpiece</string>
+			<key>defaults</key>
+			<string>com.axs.btcallspeaker</string>
+			<key>default</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>选择蓝牙设备</string>
+			<key>action</key>
+			<string>axs_btcs_openDevices:</string>
+			<key>key</key>
+			<string>devicePolicies</string>
+			<key>defaults</key>
+			<string>com.axs.btcallspeaker</string>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>诊断与日志</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>查看运行日志</string>
+			<key>action</key>
+			<string>axs_btcs_openLog:</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>在 Filza 中打开日志</string>
+			<key>action</key>
+			<string>axs_btcs_openFilza:</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -31,7 +94,7 @@
 			<key>key</key>
 			<string>version</string>
 			<key>default</key>
-			<string>1.5.2</string>
+			<string>1.5.3</string>
 		</dict>
 
 	</array>

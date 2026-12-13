@@ -1,18 +1,14 @@
 #import "AxsBtCallSpeakerRootListController.h"
-#import "AxsBtCallSpeakerDeviceEnumerator.h"
-#import "AxsBtCallSpeakerDeviceDetailController.h"
-#import "AxsBtCallSpeakerLogViewController.h"
 #import "AxsBtCallSpeakerPreferences.h"
+#import "AxsBtCallSpeakerDeviceListController.h"
+#import "AxsBtCallSpeakerLogViewController.h"
+#import "AxsBtCallSpeakerUI.h"
 #import "AxsBtCallSpeakerDeviceStore.h"
 #import "AxsBtCallSpeakerAddress.h"
-#import "AxsBtCallSpeakerUI.h"
-#import "AxsBtCallSpeakerGearIcon.h"
+#import <Preferences/PSSpecifier.h>
 #import <UIKit/UIKit.h>
 
-static NSString *const kAxsPanelVersion = @"1.5.2";
-static NSString *const kAxsHomeSpeaker = @"speaker";
-static NSString *const kAxsHomeEarpiece = @"earpiece";
-static NSString *const kAxsHomeSpeakerProximity = @"speaker_proximity";
+static NSString *const kAxsPanelVersion = @"1.5.3";
 
 #pragma mark - 面板诊断日志（与 DeviceEnumerator 写同一个 prefs.log，每次落盘）
 
@@ -58,148 +54,183 @@ static void axs_panelLog(NSString *message) {
     } @catch (__unused NSException *e) {}
 }
 
-#pragma mark - 顶部总开关卡片（仿系统蓝牙页顶部“蓝牙”开关）
+#pragma mark - 顶部品牌头部（图标 + 名称 + 实时状态卡片）
 
-@interface AxsBtCallSpeakerMasterSwitchCard : UIView
+@interface AxsBtCallSpeakerHeaderView : UIView
+@property (nonatomic, strong) UIImageView *iconView;
 @property (nonatomic, strong) UILabel *titleLabel;
-@property (nonatomic, strong) UISwitch *toggle;
-@property (nonatomic, copy) void (^onToggle)(BOOL on);
-- (void)axs_setOn:(BOOL)on animated:(BOOL)animated;
+@property (nonatomic, strong) UILabel *subtitleLabel;
+@property (nonatomic, strong) UIView *cardView;
+@property (nonatomic, strong) UIView *dotView;
+@property (nonatomic, strong) UILabel *summaryLabel;
+@property (nonatomic, strong) UILabel *detailLabel;
+@property (nonatomic, strong) UIImageView *chevronView;
+@property (nonatomic, copy) void (^onTapCard)(void);
+- (void)axs_updateSelected:(NSUInteger)selected
+                     online:(NSUInteger)online
+                    speaker:(NSUInteger)speaker
+                   earpiece:(NSUInteger)earpiece
+                    enabled:(BOOL)enabled;
++ (CGFloat)axs_heightForWidth:(CGFloat)width;
 @end
 
-@implementation AxsBtCallSpeakerMasterSwitchCard
+@implementation AxsBtCallSpeakerHeaderView
+
++ (CGFloat)axs_heightForWidth:(CGFloat)width {
+    // 精简高度：上排图标/标题 44 + 间距 12 + 状态卡 58 + 上下边距 24
+    return 138;
+}
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-        self.layer.cornerRadius = 14;
-        self.layer.masksToBounds = YES;
+        self.backgroundColor = [UIColor clearColor];
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+
+        _iconView = [[UIImageView alloc] init];
+        _iconView.contentMode = UIViewContentModeScaleAspectFill;
+        _iconView.layer.cornerRadius = 13;
+        _iconView.layer.masksToBounds = YES;
+        _iconView.layer.shadowColor = [UIColor blackColor].CGColor;
+        _iconView.layer.shadowOpacity = 0.18;
+        _iconView.layer.shadowOffset = CGSizeMake(0, 4);
+        _iconView.layer.shadowRadius = 8;
+        @try {
+            UIImage *icon = [AxsBtCallSpeakerUI axs_pluginIcon];
+            if (icon) _iconView.image = icon;
+        } @catch (__unused NSException *e) {}
+        [self addSubview:_iconView];
 
         _titleLabel = [[UILabel alloc] init];
-        _titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
+        _titleLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
         _titleLabel.textColor = [UIColor labelColor];
         _titleLabel.text = @"蓝牙通话免提";
         [self addSubview:_titleLabel];
 
-        _toggle = [[UISwitch alloc] init];
-        [_toggle addTarget:self action:@selector(axs_toggleChanged) forControlEvents:UIControlEventValueChanged];
-        [self addSubview:_toggle];
+        _subtitleLabel = [[UILabel alloc] init];
+        _subtitleLabel.font = [UIFont systemFontOfSize:12];
+        _subtitleLabel.textColor = [UIColor secondaryLabelColor];
+        _subtitleLabel.numberOfLines = 1;
+        _subtitleLabel.adjustsFontSizeToFitWidth = YES;
+        _subtitleLabel.minimumScaleFactor = 0.8;
+        _subtitleLabel.text = @"连接指定蓝牙，来电接通自动免提或听筒";
+        [self addSubview:_subtitleLabel];
+
+        _cardView = [[UIView alloc] init];
+        _cardView.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+        _cardView.layer.cornerRadius = 16;
+        _cardView.layer.masksToBounds = YES;
+        _cardView.userInteractionEnabled = YES;
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                              action:@selector(axs_cardTapped)];
+        [_cardView addGestureRecognizer:tap];
+        [self addSubview:_cardView];
+
+        _dotView = [[UIView alloc] init];
+        _dotView.layer.cornerRadius = 4.5;
+        _dotView.layer.masksToBounds = YES;
+        _dotView.backgroundColor = [UIColor systemGray3Color];
+        [_cardView addSubview:_dotView];
+
+        _summaryLabel = [[UILabel alloc] init];
+        _summaryLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+        _summaryLabel.textColor = [UIColor labelColor];
+        [_cardView addSubview:_summaryLabel];
+
+        _detailLabel = [[UILabel alloc] init];
+        _detailLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+        _detailLabel.textColor = [UIColor secondaryLabelColor];
+        _detailLabel.textAlignment = NSTextAlignmentRight;
+        [_cardView addSubview:_detailLabel];
+
+        _chevronView = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"chevron.right"]];
+        _chevronView.tintColor = [UIColor tertiaryLabelColor];
+        _chevronView.contentMode = UIViewContentModeScaleAspectFit;
+        [_cardView addSubview:_chevronView];
     }
     return self;
 }
 
-- (void)axs_toggleChanged {
-    if (self.onToggle) self.onToggle(self.toggle.isOn);
+- (void)axs_cardTapped {
+    if (self.onTapCard) self.onTapCard();
 }
 
-- (void)axs_setOn:(BOOL)on animated:(BOOL)animated {
-    [self.toggle setOn:on animated:animated];
-}
-
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    CGFloat h = self.bounds.size.height;
-    CGFloat w = self.bounds.size.width;
-    CGFloat side = 20;
-    CGFloat sw = 51, sh = 31;
-    self.toggle.frame = CGRectMake(w - side - sw, (h - sh) / 2.0, sw, sh);
-    self.titleLabel.frame = CGRectMake(side, 0, w - side * 2 - sw - 12, h);
-}
-
-+ (CGFloat)height { return 56; }
-
-@end
-
-#pragma mark - 设备行 Cell（名称 + 灰色状态 + 蓝色齿轮）
-
-@interface AxsBtCallSpeakerHomeDeviceCell : UITableViewCell
-@property (nonatomic, strong) UILabel *nameLabel;
-@property (nonatomic, strong) UILabel *statusLabel;
-@property (nonatomic, strong) UIImageView *gearView;
-- (void)axs_configureWithName:(NSString *)name configured:(BOOL)configured;
-@end
-
-@implementation AxsBtCallSpeakerHomeDeviceCell
-
-- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
-    if ((self = [super initWithStyle:UITableViewCellStyleDefault reuseIdentifier:reuseIdentifier])) {
-        self.selectionStyle = UITableViewCellSelectionStyleDefault;
-        self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-        self.contentView.backgroundColor = [UIColor clearColor];
-
-        _nameLabel = [[UILabel alloc] init];
-        _nameLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
-        _nameLabel.textColor = [UIColor labelColor];
-        _nameLabel.numberOfLines = 1;
-        [self.contentView addSubview:_nameLabel];
-
-        _statusLabel = [[UILabel alloc] init];
-        _statusLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
-        _statusLabel.textColor = [UIColor secondaryLabelColor];
-        _statusLabel.textAlignment = NSTextAlignmentRight;
-        _statusLabel.numberOfLines = 1;
-        [self.contentView addSubview:_statusLabel];
-
-        _gearView = [[UIImageView alloc] init];
-        UIImage *gear = [AxsBtCallSpeakerGearIcon axs_gearImageWithSize:28];
-        _gearView.image = gear;
-        _gearView.contentMode = UIViewContentModeScaleAspectFit;
-        [self.contentView addSubview:_gearView];
-    }
-    return self;
-}
-
-- (void)axs_configureWithName:(NSString *)name configured:(BOOL)configured {
-    self.nameLabel.text = name.length ? name : @"未知蓝牙设备";
-    self.statusLabel.text = configured ? @"已设置" : @"未设置";
-    self.statusLabel.textColor = [UIColor secondaryLabelColor];
-    [self.statusLabel sizeToFit];
+- (void)axs_updateSelected:(NSUInteger)selected
+                     online:(NSUInteger)online
+                    speaker:(NSUInteger)speaker
+                   earpiece:(NSUInteger)earpiece
+                    enabled:(BOOL)enabled {
+    @try {
+        if (!enabled) {
+            self.dotView.backgroundColor = [UIColor systemGray3Color];
+            self.summaryLabel.text = @"功能已关闭";
+            self.detailLabel.text = @"点此开启";
+            return;
+        }
+        if (selected == 0) {
+            self.dotView.backgroundColor = [UIColor systemGray3Color];
+            self.summaryLabel.text = @"尚未选择蓝牙设备";
+            self.detailLabel.text = @"去选择";
+        } else {
+            self.dotView.backgroundColor = online > 0 ? [UIColor systemGreenColor] : [UIColor systemOrangeColor];
+            self.summaryLabel.text = [NSString stringWithFormat:@"已选 %lu 台 · 在线 %lu 台",
+                                      (unsigned long)selected, (unsigned long)online];
+            self.detailLabel.text = [NSString stringWithFormat:@"免提 %lu · 听筒 %lu",
+                                     (unsigned long)speaker, (unsigned long)earpiece];
+        }
+    } @catch (__unused NSException *e) {}
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat w = self.contentView.bounds.size.width;
-    CGFloat h = self.contentView.bounds.size.height;
-    CGFloat side = 20;
-    CGFloat gearSize = 28;
-    CGFloat gearRight = 16;
-    CGFloat statusGap = 12;
+    @try {
+        CGFloat w = self.bounds.size.width;
+        if (w <= 0) return;
+        CGFloat side = 16;
+        CGFloat top = 12;
+        CGFloat iconSize = 44;
 
-    self.gearView.frame = CGRectMake(w - gearRight - gearSize, (h - gearSize) / 2.0, gearSize, gearSize);
+        self.iconView.frame = CGRectMake(side, top, iconSize, iconSize);
+        self.iconView.layer.cornerRadius = 10;
 
-    CGFloat statusW = self.statusLabel.bounds.size.width;
-    CGFloat statusH = 22;
-    CGFloat statusRight = gearRight + gearSize + statusGap;
-    self.statusLabel.frame = CGRectMake(w - statusRight - statusW, (h - statusH) / 2.0, statusW, statusH);
+        CGFloat textX = side + iconSize + 12;
+        CGFloat textW = MAX(w - textX - side, 40);
+        self.titleLabel.frame = CGRectMake(textX, top + 1, textW, 22);
+        self.subtitleLabel.frame = CGRectMake(textX, top + 25, textW, 20);
 
-    CGFloat textW = w - side - statusRight - statusW - 12;
-    self.nameLabel.frame = CGRectMake(side, 0, MAX(textW, 40), h);
+        CGFloat cardY = top + iconSize + 12;
+        CGFloat cardH = 58;
+        CGFloat cardW = w - side * 2;
+        self.cardView.frame = CGRectMake(side, cardY, cardW, cardH);
+
+        CGFloat dot = 9;
+        self.dotView.frame = CGRectMake(16, (cardH - dot) / 2.0, dot, dot);
+
+        [self.detailLabel sizeToFit];
+        CGFloat detailW = MIN(self.detailLabel.bounds.size.width, cardW * 0.45);
+        CGFloat chevW = 12, chevH = 14;
+        self.chevronView.frame = CGRectMake(cardW - 16 - chevW, (cardH - chevH) / 2.0, chevW, chevH);
+        self.detailLabel.frame = CGRectMake(cardW - 16 - chevW - 8 - detailW, 0, detailW, cardH);
+
+        CGFloat sumX = 16 + dot + 10;
+        CGFloat sumW = MAX(cardW - sumX - 16 - chevW - 8 - detailW - 8, 40);
+        self.summaryLabel.frame = CGRectMake(sumX, 0, sumW, cardH);
+    } @catch (__unused NSException *e) {}
 }
 
 @end
 
-#pragma mark - 入口控制器（PSViewController 自持独立 tableView，无嵌套）
+#pragma mark - Root List Controller
 
-@interface AxsBtCallSpeakerRootListController () <UITableViewDataSource, UITableViewDelegate>
-@property (nonatomic, strong) UITableView *homeTableView;
-@property (nonatomic, strong) NSArray<AxsBtCallSpeakerDeviceInfo *> *devices;
-@property (nonatomic, strong) NSDictionary<NSString *, NSString *> *policies;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *names;
-@property (nonatomic, strong) AxsBtCallSpeakerMasterSwitchCard *switchCard;
-@property (nonatomic, strong) UIView *headerContainer;
-@property (nonatomic, strong) UILabel *hintLabel;
-@property (nonatomic, strong) NSTimer *cachePollTimer;
-@property (nonatomic, strong) NSDate *lastCacheMtime;
-@property (nonatomic, assign) BOOL enabled;
-@property (nonatomic, assign) BOOL didLogFirstCell;
+@interface AxsBtCallSpeakerRootListController ()
+@property (nonatomic, strong) AxsBtCallSpeakerHeaderView *headerView;
+@property (nonatomic, strong) NSTimer *headerTimer;
+@property (nonatomic, assign) BOOL headerInstalled;
 @end
 
 @implementation AxsBtCallSpeakerRootListController
 
-#pragma mark - 最早生命周期埋点（用于定位“装没装上 / 崩在哪一步”）
-
 + (void)load {
-    axs_panelLog(@"+load 类已加载（bundle 已被 PreferenceLoader 加载）");
+    axs_panelLog(@"+load 类已加载（bundle 已被 PreferenceLoader 加载，v1.5.3 稳定骨架）");
 }
 
 + (void)initialize {
@@ -208,417 +239,233 @@ static void axs_panelLog(NSString *message) {
     }
 }
 
-- (instancetype)init {
-    axs_panelLog(@"init 进入");
-    self = [super init];
-    if (self) {
-        axs_panelLog(@"init 完成");
+- (NSMutableArray *)specifiers {
+    if (!_specifiers) {
+        axs_panelLog(@"specifiers getter 首次构建（loadSpecifiersFromPlistName）");
+        _specifiers = [[self loadSpecifiersFromPlistName:@"AxsBtCallSpeakerRoot" target:self] mutableCopy];
+        [self axs_btcs_refreshDynamicTitles];
+        axs_panelLog([NSString stringWithFormat:@"specifiers 构建完成，%lu 项",
+                      (unsigned long)_specifiers.count]);
     }
-    return self;
-}
-
-- (instancetype)initForContentSize:(CGSize)contentSize {
-    axs_panelLog([NSString stringWithFormat:@"initForContentSize:%@", NSStringFromCGSize(contentSize)]);
-    self = [super initForContentSize:contentSize];
-    if (self) {
-        axs_panelLog(@"initForContentSize 完成");
-    }
-    return self;
-}
-
-- (void)loadView {
-    axs_panelLog(@"loadView 进入");
-    [super loadView];
-    // PSViewController 默认 self.view 为普通 UIView（非 UITableView），这里显式给一个底色。
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    axs_panelLog([NSString stringWithFormat:@"loadView 完成，view=%@", NSStringFromClass([self.view class])]);
+    return _specifiers;
 }
 
 - (void)viewDidLoad {
     axs_panelLog(@"viewDidLoad 进入");
     [super viewDidLoad];
-
     self.title = @"蓝牙通话免提";
     self.navigationItem.title = @"蓝牙通话免提";
+    [self axs_installHeaderOnce];
+    axs_panelLog([NSString stringWithFormat:@"viewDidLoad 完成，tableView=%@",
+                  NSStringFromClass([self.tableView class])]);
+}
 
-    // 独立的 InsetGrouped tableView，直接铺在普通 UIView 上，不存在嵌套 UITableView。
-    self.homeTableView = [[UITableView alloc] initWithFrame:self.view.bounds
-                                                      style:UITableViewStyleInsetGrouped];
-    self.homeTableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    self.homeTableView.dataSource = self;
-    self.homeTableView.delegate = self;
-    self.homeTableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    self.homeTableView.rowHeight = 56;
-    self.homeTableView.estimatedRowHeight = 56;
-    self.homeTableView.separatorInset = UIEdgeInsetsMake(0, 20, 0, 16);
-    if (@available(iOS 11.0, *)) {
-        self.homeTableView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentAutomatic;
+/// 一次性安装顶部头部：只在 viewDidLoad 执行，避免在 viewDidLayoutSubviews 反复回写 tableHeaderView
+/// 与 PSListController 私有布局冲突。
+- (void)axs_installHeaderOnce {
+    if (self.headerInstalled) return;
+    self.headerInstalled = YES;
+    @try {
+        CGFloat w = CGRectGetWidth(self.tableView.bounds);
+        if (w <= 0) w = [UIScreen mainScreen].bounds.size.width;
+        CGFloat h = [AxsBtCallSpeakerHeaderView axs_heightForWidth:w];
+        AxsBtCallSpeakerHeaderView *header = [[AxsBtCallSpeakerHeaderView alloc] initWithFrame:CGRectMake(0, 0, w, h)];
+        __weak typeof(self) weakSelf = self;
+        header.onTapCard = ^{
+            [weakSelf axs_btcs_openDevices:nil];
+        };
+        self.headerView = header;
+        self.tableView.tableHeaderView = header;
+        [self axs_refreshHeader];
+    } @catch (__unused NSException *e) {
+        self.headerView = nil;
     }
-    [self.homeTableView registerClass:[AxsBtCallSpeakerHomeDeviceCell class] forCellReuseIdentifier:@"homeDevice"];
-    [self.homeTableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"homeAction"];
-    [self.view addSubview:self.homeTableView];
-    axs_panelLog(@"homeTableView 已创建并添加");
-
-    [self axs_buildHeader];
-    axs_panelLog(@"buildHeader 完成，开始首次 reload");
-    [self axs_reload];
-    axs_panelLog(@"viewDidLoad 完成");
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     axs_panelLog(@"viewWillAppear 进入");
     [super viewWillAppear:animated];
-    self.navigationItem.title = @"蓝牙通话免提";
-    [self axs_reload];
-    [self axs_startCachePolling];
+    [self axs_installHeaderOnce];
+    [self axs_btcs_refreshDynamicTitles];
+    [self reloadSpecifiers];
+    [self axs_refreshHeader];
+    [self axs_startHeaderTimer];
+    axs_panelLog(@"viewWillAppear 完成");
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    axs_panelLog([NSString stringWithFormat:@"viewDidAppear，tableView=%@ 设备数=%lu",
-                  NSStringFromClass([self.homeTableView class]), (unsigned long)self.devices.count]);
+    axs_panelLog(@"viewDidAppear");
+    // 首次布局完成后，若宽度从 0 变为实际值，仅校正一次 header 宽度（不重复 set tableHeaderView）。
+    [self axs_syncHeaderWidthOnce];
+}
+
+- (void)axs_syncHeaderWidthOnce {
+    @try {
+        if (!self.headerView) return;
+        CGFloat w = CGRectGetWidth(self.tableView.bounds);
+        if (w <= 0) return;
+        CGFloat h = [AxsBtCallSpeakerHeaderView axs_heightForWidth:w];
+        CGRect f = self.headerView.frame;
+        if (f.size.width != w || f.size.height != h) {
+            f.size.width = w;
+            f.size.height = h;
+            self.headerView.frame = f;
+            // 仅在高度变化时重新赋值以触发 tableView 重新计算 header 占位。
+            if (self.tableView.tableHeaderView == self.headerView) {
+                self.tableView.tableHeaderView = self.headerView;
+            }
+        }
+    } @catch (__unused NSException *e) {}
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
-    [self axs_stopCachePolling];
-}
-
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    if (!self.homeTableView) return;
-    if (!CGRectEqualToRect(self.homeTableView.frame, self.view.bounds)) {
-        self.homeTableView.frame = self.view.bounds;
-    }
-    // 宽度变化时校正头部宽度（不重复 set tableHeaderView，避免布局抖动）。
-    CGFloat w = self.homeTableView.bounds.size.width;
-    if (w <= 0 || !self.headerContainer) return;
-    CGRect f = self.headerContainer.frame;
-    if (f.size.width != w) {
-        f.size.width = w;
-        self.headerContainer.frame = f;
-        CGRect cardF = self.switchCard.frame;
-        cardF.size.width = w - 32;
-        self.switchCard.frame = cardF;
-        CGRect hintF = self.hintLabel.frame;
-        hintF.size.width = w - 40;
-        self.hintLabel.frame = hintF;
-    }
+    [self axs_stopHeaderTimer];
 }
 
 - (void)dealloc {
-    [self axs_stopCachePolling];
+    [self axs_stopHeaderTimer];
     axs_panelLog(@"dealloc");
 }
 
-#pragma mark - 顶部头部（总开关卡片 + 说明）
+#pragma mark - 顶部状态卡片实时刷新
 
-- (void)axs_buildHeader {
-    CGFloat w = [UIScreen mainScreen].bounds.size.width;
-    CGFloat cardH = [AxsBtCallSpeakerMasterSwitchCard height];
-    CGFloat hintH = 38;
-    CGFloat topPad = 12;
-    CGFloat gap = 10;
-    CGFloat headerH = topPad + cardH + gap + hintH + 8;
-
-    UIView *container = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, headerH)];
-    container.backgroundColor = [UIColor clearColor];
-
-    self.switchCard = [[AxsBtCallSpeakerMasterSwitchCard alloc] initWithFrame:CGRectMake(16, topPad, w - 32, cardH)];
-    __weak typeof(self) weakSelf = self;
-    self.switchCard.onToggle = ^(BOOL on) {
-        [weakSelf axs_setEnabled:on];
-    };
-    [container addSubview:self.switchCard];
-
-    self.hintLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, topPad + cardH + gap, w - 40, hintH)];
-    self.hintLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
-    self.hintLabel.textColor = [UIColor secondaryLabelColor];
-    self.hintLabel.numberOfLines = 0;
-    self.hintLabel.text = @"开启后，勾选的蓝牙设备来电接通时自动切换音频；点设备可设置免提、听筒或贴耳自动听筒。";
-    [container addSubview:self.hintLabel];
-
-    self.headerContainer = container;
-    self.homeTableView.tableHeaderView = container;
+- (void)axs_startHeaderTimer {
+    [self axs_stopHeaderTimer];
+    self.headerTimer = [NSTimer scheduledTimerWithTimeInterval:0.8
+                                                        target:self
+                                                      selector:@selector(axs_refreshHeader)
+                                                      userInfo:nil
+                                                       repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.headerTimer forMode:NSRunLoopCommonModes];
 }
 
-#pragma mark - 数据加载
+- (void)axs_stopHeaderTimer {
+    [self.headerTimer invalidate];
+    self.headerTimer = nil;
+}
 
-- (void)axs_reload {
-    axs_panelLog(@"axs_reload 开始");
-    // 整体保护：偏好读取 / 一次性迁移 / 蓝牙枚举任一环节在设置进程异常，都不能让面板闪退，
-    // 最坏情况是显示空设备列表与默认开关。
+- (void)axs_refreshHeader {
+    if (!self.headerView) return;
     @try {
         NSDictionary *prefs = axs_btcallspeaker_readPreferences();
-        if (![prefs isKindOfClass:[NSDictionary class]]) prefs = @{};
-        axs_panelLog([NSString stringWithFormat:@"读取偏好完成，键=%lu", (unsigned long)prefs.count]);
+        BOOL enabled = prefs[@"enabled"] ? [prefs[@"enabled"] boolValue] : YES;
 
-        // 一次性迁移（v1.5.0）：旧版“免提(speaker)”配合全局贴耳开关（默认开）等价于新版第三模式
-        // “免提贴耳听筒(speaker_proximity)”。仅在迁移标记缺失时执行一次，避免覆盖用户之后的手动选择。
-        [self axs_migrateLegacyPoliciesIfNeeded:prefs];
-        prefs = axs_btcallspeaker_readPreferences();
-        if (![prefs isKindOfClass:[NSDictionary class]]) prefs = @{};
+        NSDictionary *policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : @{};
+        NSUInteger selected = policies.count;
+        NSUInteger speaker = 0, earpiece = 0;
+        for (NSString *key in policies) {
+            NSString *value = policies[key];
+            if ([value isEqualToString:@"speaker"]) speaker++;
+            else if ([value isEqualToString:@"earpiece"]) earpiece++;
+        }
 
-        self.enabled = prefs[@"enabled"] ? [prefs[@"enabled"] boolValue] : YES;
-        self.policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : @{};
-        NSDictionary *storedNames = [prefs[@"deviceNames"] isKindOfClass:[NSDictionary class]] ? prefs[@"deviceNames"] : @{};
-        self.names = [storedNames mutableCopy] ?: [NSMutableDictionary dictionary];
-
-        axs_panelLog(@"开始枚举设备");
+        NSUInteger online = 0;
         @try {
-            self.devices = [AxsBtCallSpeakerDeviceEnumerator axs_enumerateDevices];
-        } @catch (NSException *e) {
-            axs_panelLog([NSString stringWithFormat:@"枚举抛异常: %@", e]);
-            self.devices = @[];
-        }
-        if (![self.devices isKindOfClass:[NSArray class]]) self.devices = @[];
-        axs_panelLog([NSString stringWithFormat:@"枚举完成，设备数=%lu", (unsigned long)self.devices.count]);
-
-        // 补全设备名缓存。
-        BOOL changed = NO;
-        for (NSString *address in self.policies) {
-            if (![address isKindOfClass:[NSString class]] || address.length == 0) continue;
-            if (self.names[address].length) continue;
-            for (AxsBtCallSpeakerDeviceInfo *d in self.devices) {
-                if ([d.address isEqualToString:address] && d.name.length) {
-                    self.names[address] = d.name;
-                    changed = YES;
-                    break;
-                }
+            NSString *cachePath = axs_btcs_deviceCachePath();
+            NSDictionary *root = [NSDictionary dictionaryWithContentsOfFile:cachePath];
+            NSDictionary *cmap = [root[@"connectedMap"] isKindOfClass:[NSDictionary class]] ? root[@"connectedMap"] : nil;
+            for (NSString *addr in policies) {
+                NSString *norm = axs_btcallspeaker_normalizeAddress(addr);
+                NSDictionary *st = cmap[addr];
+                if (![st isKindOfClass:[NSDictionary class]] && norm.length) st = cmap[norm];
+                if ([st isKindOfClass:[NSDictionary class]] && [st[@"connected"] boolValue]) online++;
             }
-        }
-        if (changed) {
-            NSError *error = nil;
-            axs_btcallspeaker_writePreference(@"deviceNames", [self.names copy], &error);
-        }
-    } @catch (NSException *e) {
-        axs_panelLog([NSString stringWithFormat:@"axs_reload 外层异常: %@", e]);
-        self.enabled = YES;
-        self.policies = @{};
-        self.names = [NSMutableDictionary dictionary];
-        self.devices = @[];
-    }
+        } @catch (__unused NSException *e) {}
 
-    @try {
-        [self.switchCard axs_setOn:self.enabled animated:NO];
-        [self.homeTableView reloadData];
-        axs_panelLog(@"reloadData 完成");
-    } @catch (NSException *e) {
-        axs_panelLog([NSString stringWithFormat:@"reloadData 异常: %@", e]);
+        [self.headerView axs_updateSelected:selected online:online speaker:speaker earpiece:earpiece enabled:enabled];
+    } @catch (__unused NSException *e) {}
+}
+
+#pragma mark - 动态标题（已选设备数）
+
+- (void)axs_btcs_refreshDynamicTitles {
+    NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+    NSArray<PSSpecifier *> *allSpecs = self.specifiers;
+
+    for (PSSpecifier *spec in allSpecs) {
+        NSString *key = [spec propertyForKey:@"key"];
+        if ([key isEqualToString:@"devicePolicies"]) {
+            NSDictionary *policies = prefs[@"devicePolicies"];
+            NSUInteger count = [policies isKindOfClass:[NSDictionary class]] ? policies.count : 0;
+            NSString *base = @"选择蓝牙设备";
+            [spec setName:count > 0 ? [NSString stringWithFormat:@"%@（已选 %lu 台）", base, (unsigned long)count] : base];
+        }
     }
 }
 
-/// v1.5.0 一次性策略迁移：旧 speaker + 全局贴耳开 → speaker_proximity。
-- (void)axs_migrateLegacyPoliciesIfNeeded:(NSDictionary *)prefs {
-    NSInteger version = [prefs[@"policyMigrationVersion"] integerValue];
-    if (version >= 1) return;
+#pragma mark - 偏好读写（面板是唯一写入方，原子写 plist 并广播）
 
-    BOOL proximityMasterOn = prefs[@"proximityToEarpiece"] ? [prefs[@"proximityToEarpiece"] boolValue] : YES;
-    NSMutableDictionary *policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]]
-        ? [prefs[@"devicePolicies"] mutableCopy] : [NSMutableDictionary dictionary];
-    BOOL changed = NO;
-    if (proximityMasterOn) {
-        for (NSString *key in policies.allKeys) {
-            if ([policies[key] isEqualToString:kAxsHomeSpeaker]) {
-                policies[key] = kAxsHomeSpeakerProximity;
-                changed = YES;
-            }
-        }
-    }
-    NSError *error = nil;
-    if (changed) {
-        axs_btcallspeaker_writePreference(@"devicePolicies", policies, &error);
-    }
-    // 无论是否有设备需要迁移，都写入标记，保证只执行一次。
-    axs_btcallspeaker_writePreference(@"policyMigrationVersion", @(1), &error);
+- (id)readPreferenceValue:(PSSpecifier *)specifier {
+    NSString *key = [specifier propertyForKey:@"key"];
+    if (key.length == 0) return nil;
+    id value = axs_btcallspeaker_readPreferences()[key] ?: [specifier propertyForKey:@"default"];
+    return value;
 }
 
-- (void)axs_setEnabled:(BOOL)on {
+- (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
+    NSString *key = [specifier propertyForKey:@"key"];
+    if (key.length == 0) return;
+
     NSError *error = nil;
-    if (!axs_btcallspeaker_writePreference(@"enabled", @(on), &error)) {
-        [self axs_showSaveError:error];
-        [self.switchCard axs_setOn:!on animated:YES];
+    if (!axs_btcallspeaker_writePreference(key, value, &error)) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"设置未保存"
+                                                                       message:error.localizedDescription ?: @"请检查配置文件路径和写入权限。"
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        [self reloadSpecifiers];
         return;
     }
-    self.enabled = on;
     [AxsBtCallSpeakerUI axs_hapticLight];
-    [self.homeTableView reloadData];
+    [self axs_btcs_refreshDynamicTitles];
+    [self axs_refreshHeader];
 }
 
-#pragma mark - 缓存轮询（SB 刷新设备缓存后自动更新连接/类型）
+#pragma mark - Actions
 
-- (void)axs_startCachePolling {
-    [self axs_stopCachePolling];
-    self.lastCacheMtime = [self axs_cacheMtime];
-    __weak typeof(self) weakSelf = self;
-    self.cachePollTimer = [NSTimer scheduledTimerWithTimeInterval:0.8
-                                                         repeats:YES
-                                                           block:^(NSTimer *t) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        NSDate *mtime = [strongSelf axs_cacheMtime];
-        if (mtime && (!strongSelf.lastCacheMtime ||
-                      [mtime timeIntervalSinceDate:strongSelf.lastCacheMtime] > 0.05)) {
-            strongSelf.lastCacheMtime = mtime;
-            [strongSelf axs_reload];
-        }
-    }];
-    [[NSRunLoop mainRunLoop] addTimer:self.cachePollTimer forMode:NSRunLoopCommonModes];
+- (void)axs_btcs_openDevices:(PSSpecifier *)spec {
+    axs_panelLog(@"action: 打开设备列表页");
+    [AxsBtCallSpeakerUI axs_hapticLight];
+    AxsBtCallSpeakerDeviceListController *vc = [[AxsBtCallSpeakerDeviceListController alloc] init];
+    [self.navigationController pushViewController:vc animated:YES];
 }
 
-- (void)axs_stopCachePolling {
-    [self.cachePollTimer invalidate];
-    self.cachePollTimer = nil;
+- (void)axs_btcs_openLog:(PSSpecifier *)spec {
+    axs_panelLog(@"action: 打开运行日志页");
+    [AxsBtCallSpeakerUI axs_hapticLight];
+    AxsBtCallSpeakerLogViewController *vc = [[AxsBtCallSpeakerLogViewController alloc] init];
+    [self.navigationController pushViewController:vc animated:YES];
 }
 
-- (NSDate *)axs_cacheMtime {
-    NSString *path = axs_btcs_deviceCachePath();
-    NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
-    id mtime = attr[NSFileModificationDate];
-    return [mtime isKindOfClass:[NSDate class]] ? mtime : nil;
-}
-
-#pragma mark - TableView DataSource / Delegate
-
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 2; // 0=我的设备，1=诊断与日志
-}
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return MAX(self.devices.count, 1); // 无设备时给一行提示
-    return 3; // 运行日志 / Filza / 版本
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return self.devices.count > 0 ? @"我的设备" : nil;
-    return @"诊断与日志";
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) {
-        if (self.devices.count == 0) return @"未读取到蓝牙设备，请先在系统“设置 → 蓝牙”中配对设备，然后返回本页。";
-        // 只统计当前列表内、且确实有策略的设备，避免历史 MAC 造成计数虚高。
-        NSUInteger setCount = 0;
-        for (AxsBtCallSpeakerDeviceInfo *d in self.devices) {
-            if ([self.policies[d.address] isKindOfClass:[NSString class]] &&
-                [(NSString *)self.policies[d.address] length] > 0) {
-                setCount++;
-            }
-        }
-        return [NSString stringWithFormat:@"共 %lu 台设备，已设置 %lu 台。点设备可设置来电通话方式。",
-                (unsigned long)self.devices.count, (unsigned long)setCount];
-    }
-    return nil;
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (!self.didLogFirstCell) {
-        self.didLogFirstCell = YES;
-        axs_panelLog([NSString stringWithFormat:@"首次 cellForRow section=%ld row=%ld 设备数=%lu",
-                      (long)indexPath.section, (long)indexPath.row, (unsigned long)self.devices.count]);
-    }
-    if (indexPath.section == 0) {
-        if (self.devices.count == 0) {
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"homeAction" forIndexPath:indexPath];
-            cell.textLabel.text = @"暂无蓝牙设备";
-            cell.textLabel.font = [UIFont systemFontOfSize:17];
-            cell.textLabel.textColor = [UIColor secondaryLabelColor];
-            cell.accessoryType = UITableViewCellAccessoryNone;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            return cell;
-        }
-        AxsBtCallSpeakerHomeDeviceCell *cell = [tableView dequeueReusableCellWithIdentifier:@"homeDevice" forIndexPath:indexPath];
-        AxsBtCallSpeakerDeviceInfo *d = self.devices[indexPath.row];
-        NSString *policy = self.policies[d.address];
-        [cell axs_configureWithName:d.name configured:policy.length > 0];
-        return cell;
-    }
-
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"homeAction" forIndexPath:indexPath];
-    cell.textLabel.font = [UIFont systemFontOfSize:17];
-    cell.textLabel.textColor = [UIColor labelColor];
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-
-    if (indexPath.row == 0) {
-        cell.textLabel.text = @"查看运行日志";
-    } else if (indexPath.row == 1) {
-        cell.textLabel.text = @"在 Filza 中打开日志";
-    } else {
-        cell.textLabel.text = @"版本";
-        cell.detailTextLabel.text = kAxsPanelVersion;
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    }
-    return cell;
-}
-
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    axs_panelLog([NSString stringWithFormat:@"didSelect section=%ld row=%ld", (long)indexPath.section, (long)indexPath.row]);
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-
-    if (indexPath.section == 0) {
-        if (self.devices.count == 0) return;
-        AxsBtCallSpeakerDeviceInfo *d = self.devices[indexPath.row];
-        [AxsBtCallSpeakerUI axs_hapticLight];
-        __weak typeof(self) weakSelf = self;
-        AxsBtCallSpeakerDeviceDetailController *vc =
-            [[AxsBtCallSpeakerDeviceDetailController alloc] initWithDevice:d
-                                                                   policy:self.policies[d.address]
-                                                                onChanged:^(NSString *policy) {
-            [weakSelf axs_reload];
-        }];
-        axs_panelLog(@"准备 push 设备详情页");
-        [self.navigationController pushViewController:vc animated:YES];
-        axs_panelLog(@"push 设备详情页完成");
-        return;
-    }
-
-    if (indexPath.row == 0) {
-        [AxsBtCallSpeakerUI axs_hapticLight];
-        AxsBtCallSpeakerLogViewController *vc = [[AxsBtCallSpeakerLogViewController alloc] init];
-        [self.navigationController pushViewController:vc animated:YES];
-    } else if (indexPath.row == 1) {
-        [AxsBtCallSpeakerUI axs_hapticLight];
-        [self axs_openFilza];
-    }
-}
-
-#pragma mark - Filza
-
-- (void)axs_openFilza {
+- (void)axs_btcs_openFilza:(PSSpecifier *)spec {
+    axs_panelLog(@"action: 打开 Filza");
+    [AxsBtCallSpeakerUI axs_hapticLight];
     NSString *path = @"/var/mobile/Library/BtCallSpeaker.log";
     NSString *relative = [path hasPrefix:@"/"] ? [path substringFromIndex:1] : path;
     NSString *encoded = [relative stringByAddingPercentEncodingWithAllowedCharacters:
                          [NSCharacterSet URLPathAllowedCharacterSet]] ?: relative;
-    NSArray<NSString *> *urls = @[
+    NSArray *urls = @[
         [NSString stringWithFormat:@"filza://view/%@", encoded],
         [NSString stringWithFormat:@"filza://%@", encoded],
     ];
-    [self axs_openURLs:urls index:0];
+    [self axs_btcs_openURLs:urls index:0];
 }
 
-- (void)axs_openURLs:(NSArray<NSString *> *)urls index:(NSUInteger)index {
+- (void)axs_btcs_openURLs:(NSArray<NSString *> *)urls index:(NSUInteger)index {
     if (index >= urls.count) {
-        [self axs_showError:[NSError errorWithDomain:@"btcs" code:1
-                                    userInfo:@{NSLocalizedDescriptionKey: @"未检测到 Filza，可使用“查看运行日志”复制内容。"}]];
+        [self axs_btcs_showError:[NSError errorWithDomain:@"btcs" code:1
+                                        userInfo:@{NSLocalizedDescriptionKey: @"未检测到 Filza，或无法打开该路径。可使用“查看运行日志”直接复制内容。"}]];
         return;
     }
     NSURL *url = [NSURL URLWithString:urls[index]];
     [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {
-        if (!success) [self axs_openURLs:urls index:index + 1];
+        if (!success) [self axs_btcs_openURLs:urls index:index + 1];
     }];
 }
 
-- (void)axs_showSaveError:(NSError *)error {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"设置未保存"
-                                                                   message:error.localizedDescription ?: @"请检查配置文件写入权限。"
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)axs_showError:(NSError *)error {
+- (void)axs_btcs_showError:(NSError *)error {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"操作失败"
                                                                    message:error.localizedDescription ?: @"未知错误"
                                                             preferredStyle:UIAlertControllerStyleAlert];
