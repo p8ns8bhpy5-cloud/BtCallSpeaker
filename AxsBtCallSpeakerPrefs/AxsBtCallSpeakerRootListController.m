@@ -1,7 +1,6 @@
 #import "AxsBtCallSpeakerRootListController.h"
 #import "AxsBtCallSpeakerPreferences.h"
 #import "AxsBtCallSpeakerDeviceRowCell.h"
-#import "AxsBtCallSpeakerLogViewController.h"
 #import "AxsBtCallSpeakerUI.h"
 #import "AxsBtCallSpeakerDeviceStore.h"
 #import "AxsBtCallSpeakerAddress.h"
@@ -14,6 +13,8 @@ static NSString *const kAxsMacKey = @"axs_mac";
 static NSString *const kAxsNameKey = @"axs_name";
 static NSString *const kAxsStatusKey = @"axs_status";
 static NSString *const kAxsPolicySpeaker = @"speaker";
+static const NSInteger kAxsHeaderCountTag = 952701;
+static NSString *const kAxsDeviceHeaderTitle = @"我的设备";
 
 #pragma mark - 面板生命周期诊断日志（写 BtCallSpeaker.prefs.log，全程 @try，绝不影响 UI）
 
@@ -66,6 +67,7 @@ static void axs_rootLog(NSString *message) {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *axs_names;
 @property (nonatomic, strong) NSMutableArray<PSSpecifier *> *axs_deviceSpecifiers;
 @property (nonatomic, strong) NSDate *axs_lastRefreshPostAt;
+@property (nonatomic, assign) NSUInteger axs_configuredCount; // 已设置（启动）的设备台数，显示在“我的设备”header 右侧
 @end
 
 @implementation AxsBtCallSpeakerRootListController
@@ -202,6 +204,7 @@ static void axs_rootLog(NSString *message) {
         // 2) 构建新设备行。
         NSMutableArray<PSSpecifier *> *newRows = [NSMutableArray array];
         NSUInteger configured = 0;
+        self.axs_configuredCount = 0;
         for (AxsBtCallSpeakerDeviceInfo *d in self.axs_devices) {
             if (![d isKindOfClass:[AxsBtCallSpeakerDeviceInfo class]]) continue;
             NSString *mac = d.address ?: @"";
@@ -249,21 +252,112 @@ static void axs_rootLog(NSString *message) {
             } @catch (__unused NSException *e) {}
         }
 
-        // 4) 分组 footer 统计 / 空状态引导。
-        NSString *footer;
-        if (self.axs_devices.count == 0) {
-            footer = @"未读取到蓝牙设备，请先在系统“设置 → 蓝牙”中配对或连接设备，再点右上角刷新。";
-        } else {
-            footer = [NSString stringWithFormat:@"共 %lu 台 · 已设置 %lu 台。点设备或右侧 ⓘ 选择“启动 / 关闭”。",
-                      (unsigned long)self.axs_devices.count, (unsigned long)configured];
-        }
-        [group setProperty:footer forKey:PSFooterTextGroupKey];
+        // 4) 计数同步到属性（显示在“我的设备”header 右侧），并刷新 header。
+        //    不再使用 group footer：说明已上移到 header 同一排（“已设置 X 台”）。
+        self.axs_configuredCount = configured;
         @try { [self reloadSpecifier:group]; } @catch (__unused NSException *e) {}
+        [self axs_refreshDeviceHeaderCount];
         axs_rootLog([NSString stringWithFormat:@"rebuild：插入新行 %lu 个，已设置 %lu 台",
                      (unsigned long)newRows.count, (unsigned long)configured]);
     } @catch (NSException *e) {
         axs_rootLog([NSString stringWithFormat:@"rebuild 异常：%@", e]);
     }
+}
+
+#pragma mark - “我的设备” header 右侧“已设置 X 台”（在系统 header 上叠加，不替换系统样式）
+
+// PSListController 已实现 viewForHeaderInSection（头文件声明），这里先取系统 header，
+// 再在“我的设备”标题同一排右侧叠加计数 label；其余 section 原样返回，零侵入。
+- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
+    UIView *header = nil;
+    if ([PSListController instancesRespondToSelector:_cmd]) {
+        header = [super tableView:tableView viewForHeaderInSection:section];
+    }
+    @try {
+        [self axs_updateHeaderCountOnView:header];
+    } @catch (NSException *e) {
+        axs_rootLog([NSString stringWithFormat:@"viewForHeader 计数异常：%@", e]);
+    }
+    return header;
+}
+
+/// 递归在 header 子树中查找文本等于 target 的 UILabel（系统 section 标题）。
+- (UILabel *)axs_findLabelInView:(UIView *)view withText:(NSString *)target {
+    if (![view isKindOfClass:[UIView class]] || target.length == 0) return nil;
+    if ([view isKindOfClass:[UILabel class]]) {
+        UILabel *label = (UILabel *)view;
+        if ([label.text isEqualToString:target]) return label;
+    }
+    for (UIView *sub in view.subviews) {
+        UILabel *found = [self axs_findLabelInView:sub withText:target];
+        if (found) return found;
+    }
+    return nil;
+}
+
+- (void)axs_updateHeaderCountOnView:(UIView *)header {
+    if (![header isKindOfClass:[UIView class]]) return;
+
+    UILabel *count = (UILabel *)[header viewWithTag:kAxsHeaderCountTag];
+    UILabel *title = [self axs_findLabelInView:header withText:kAxsDeviceHeaderTitle];
+
+    // 非“我的设备”header：隐藏复用残留的计数 label。
+    if (!title) {
+        if (count) count.hidden = YES;
+        return;
+    }
+
+    if (!count) {
+        count = [[UILabel alloc] init];
+        count.tag = kAxsHeaderCountTag;
+        count.translatesAutoresizingMaskIntoConstraints = NO;
+        count.textAlignment = NSTextAlignmentRight;
+        count.numberOfLines = 1;
+        count.backgroundColor = [UIColor clearColor];
+        // 直接复制系统标题的字体/颜色，保证与“我的设备”同字号同灰，原生一致。
+        count.font = title.font ?: [UIFont systemFontOfSize:13.0];
+        count.textColor = title.textColor ?: [UIColor secondaryLabelColor];
+
+        UIView *container = title.superview;
+        if (![container isKindOfClass:[UIView class]]) container = header;
+        [container addSubview:count];
+
+        // 垂直对齐系统标题；右侧相对 header 右缘留 16pt（insetGrouped 卡片边距）；
+        // 与左侧标题保持至少 12pt 间距，避免窄屏重叠。
+        [NSLayoutConstraint activateConstraints:@[
+            [count.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+            [count.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-16.0],
+            [count.leadingAnchor constraintGreaterThanOrEqualToAnchor:title.trailingAnchor constant:12.0],
+        ]];
+    }
+
+    count.hidden = NO;
+    count.text = [NSString stringWithFormat:@"已设置 %lu 台", (unsigned long)self.axs_configuredCount];
+}
+
+- (UITableView *)axs_tableView {
+    @try {
+        id table = [self table]; // PSListController 声明的访问器，返回其内部 UITableView
+        if ([table isKindOfClass:[UITableView class]]) return (UITableView *)table;
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+/// rebuild 后若 header 已在屏上，直接更新计数文本；未创建则等下次 viewForHeaderInSection 读取最新值。
+- (void)axs_refreshDeviceHeaderCount {
+    @try {
+        UITableView *tv = [self axs_tableView];
+        if (!tv) return;
+        for (NSInteger s = 0; s < (NSInteger)tv.numberOfSections; s++) {
+            UIView *hv = [tv headerViewForSection:s];
+            if (!hv) continue;
+            UILabel *count = (UILabel *)[hv viewWithTag:kAxsHeaderCountTag];
+            if (count) {
+                count.text = [NSString stringWithFormat:@"已设置 %lu 台",
+                              (unsigned long)self.axs_configuredCount];
+            }
+        }
+    } @catch (__unused NSException *e) {}
 }
 
 #pragma mark - 自定义设备行：注入 ⓘ 点击回调（照搬 YinCamera 真机验证的 willDisplayCell 模式）
@@ -300,7 +394,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 #pragma mark - 设备行点击：整行 / ⓘ 都弹“启动 / 关闭”操作表
 
 // 整行点击由本类接管：设备行弹操作表（不调 super，避免 PS 对自定义 cell 的默认行为）；
-// 其余行（启动开关、日志、Filza、版本）原样交给 PSListController，保持原生行为。
+// 其余行（启动开关、版本）原样交给 PSListController，保持原生行为。
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     @try {
         PSSpecifier *spec = [self specifierAtIndexPath:indexPath];
@@ -455,46 +549,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [AxsBtCallSpeakerUI axs_hapticLight];
 }
 
-#pragma mark - Actions（日志 / Filza）
-
-- (void)axs_btcs_openLog:(PSSpecifier *)spec {
-    [AxsBtCallSpeakerUI axs_hapticLight];
-    AxsBtCallSpeakerLogViewController *vc = [[AxsBtCallSpeakerLogViewController alloc] init];
-    [self.navigationController pushViewController:vc animated:YES];
-}
-
-- (void)axs_btcs_openFilza:(PSSpecifier *)spec {
-    [AxsBtCallSpeakerUI axs_hapticLight];
-    NSString *path = @"/var/mobile/Library/BtCallSpeaker.log";
-    NSString *relative = [path hasPrefix:@"/"] ? [path substringFromIndex:1] : path;
-    NSString *encoded = [relative stringByAddingPercentEncodingWithAllowedCharacters:
-                         [NSCharacterSet URLPathAllowedCharacterSet]] ?: relative;
-    NSArray *urls = @[
-        [NSString stringWithFormat:@"filza://view/%@", encoded],
-        [NSString stringWithFormat:@"filza://%@", encoded],
-    ];
-    [self axs_btcs_openURLs:urls index:0];
-}
-
-- (void)axs_btcs_openURLs:(NSArray<NSString *> *)urls index:(NSUInteger)index {
-    if (index >= urls.count) {
-        [self axs_btcs_showError:[NSError errorWithDomain:@"btcs" code:1
-                                        userInfo:@{NSLocalizedDescriptionKey: @"未检测到 Filza，或无法打开该路径。可使用“查看运行日志”直接复制内容。"}]];
-        return;
-    }
-    NSURL *url = [NSURL URLWithString:urls[index]];
-    [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {
-        if (!success) [self axs_btcs_openURLs:urls index:index + 1];
-    }];
-}
-
-- (void)axs_btcs_showError:(NSError *)error {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"操作失败"
-                                                                   message:error.localizedDescription ?: @"未知错误"
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
+#pragma mark - 保存失败提示（日志/Filza 入口已按需求从设置页移除；后台仍静默写 BtCallSpeaker.prefs.log 供排查）
 
 - (void)axs_showSaveError:(NSError *)error {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"设置未保存"

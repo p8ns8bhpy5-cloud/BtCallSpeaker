@@ -3,6 +3,7 @@
 #import <UIKit/UIKit.h>
 
 @interface AxsBtCallSpeakerDeviceRowCell ()
+@property (nonatomic, strong) UILabel *axs_nameLabel;
 @property (nonatomic, strong) UILabel *axs_statusLabel;
 @property (nonatomic, strong) UIButton *axs_infoButton;
 @end
@@ -21,19 +22,30 @@
         self.backgroundColor = [UIColor clearColor];
         self.contentView.backgroundColor = [UIColor clearColor];
 
-        // 设备名使用 PSTableCell 自带 textLabel（PS 会统一字体/颜色/截断）。
-        self.textLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightRegular];
-        self.textLabel.textColor = [UIColor labelColor];
-        self.textLabel.numberOfLines = 1;
-        self.textLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        // 关键：隐藏 PSTableCell 自带标题 label（textLabel / titleTextLabel / titleLabel），
+        // 改用完全自控的 axs_nameLabel。避免 PS 在 refresh 时覆盖字体，或 modern layout
+        // 下双标题 label 重叠造成“字偏大/发粗”。
+        [self axs_hideSystemTitleLabels];
 
+        // 设备名：固定 17pt regular（按真机系统蓝牙截图量得，与原生一致）。
+        _axs_nameLabel = [[UILabel alloc] init];
+        _axs_nameLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightRegular];
+        _axs_nameLabel.textColor = [UIColor labelColor];
+        _axs_nameLabel.numberOfLines = 1;
+        _axs_nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _axs_nameLabel.backgroundColor = [UIColor clearColor];
+        [self.contentView addSubview:_axs_nameLabel];
+
+        // 状态：15pt 原生灰（对应系统蓝牙“未连接”的字号/颜色）。
         _axs_statusLabel = [[UILabel alloc] init];
-        _axs_statusLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightRegular];
-        _axs_statusLabel.textColor = [UIColor secondaryLabelColor]; // 原生灰
+        _axs_statusLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightRegular];
+        _axs_statusLabel.textColor = [UIColor secondaryLabelColor];
         _axs_statusLabel.textAlignment = NSTextAlignmentRight;
         _axs_statusLabel.numberOfLines = 1;
+        _axs_statusLabel.backgroundColor = [UIColor clearColor];
         [self.contentView addSubview:_axs_statusLabel];
 
+        // ⓘ：系统蓝牙原生即蓝色 #007AFF；视觉直径 22pt，点击热区保持 36pt。
         _axs_infoButton = [UIButton buttonWithType:UIButtonTypeSystem];
         UIImage *infoImg = nil;
         if ([UIImage respondsToSelector:@selector(systemImageNamed:)]) {
@@ -46,7 +58,6 @@
         [_axs_infoButton setImage:infoImg forState:UIControlStateNormal];
         _axs_infoButton.tintColor = [UIColor systemBlueColor];
         _axs_infoButton.contentMode = UIViewContentModeScaleAspectFit;
-        // 扩大点击热区到 36pt（视觉图标仍为 28pt，由 layoutSubviews 控制 imageView 尺寸）。
         _axs_infoButton.frame = CGRectMake(0, 0, 36, 36);
         [_axs_infoButton addTarget:self
                              action:@selector(axs_infoTapped)
@@ -58,14 +69,33 @@
     return self;
 }
 
+/// 隐藏 PSTableCell 可能使用的全部系统标题 label（运行时安全访问，不依赖私有头）。
+- (void)axs_hideSystemTitleLabels {
+    self.textLabel.hidden = YES;
+    for (NSString *selName in @[@"titleTextLabel", @"titleLabel"]) {
+        @try {
+            SEL sel = NSSelectorFromString(selName);
+            if ([self respondsToSelector:sel]) {
+                id obj = [self performSelector:sel];
+                if ([obj isKindOfClass:[UILabel class]]) {
+                    ((UILabel *)obj).hidden = YES;
+                }
+            }
+        } @catch (__unused NSException *e) {}
+    }
+}
+
 - (void)refreshCellContentsWithSpecifier:(PSSpecifier *)specifier {
     [super refreshCellContentsWithSpecifier:specifier];
+    // super 可能重新显示/配置系统标题 label，每次刷新都再次隐藏，确保只有自控 label 可见。
+    [self axs_hideSystemTitleLabels];
     [self axs_refreshFromSpecifier:specifier];
 }
 
 - (void)prepareForReuse {
     [super prepareForReuse];
     self.onInfoTapped = nil;
+    [self axs_hideSystemTitleLabels];
 }
 
 - (void)axs_refreshFromSpecifier:(PSSpecifier *)specifier {
@@ -73,13 +103,13 @@
 
     NSString *name = [specifier propertyForKey:@"axs_name"];
     if ([name isKindOfClass:[NSString class]] && name.length) {
-        self.textLabel.text = name;
+        self.axs_nameLabel.text = name;
     } else {
-        self.textLabel.text = specifier.name ?: @"";
+        self.axs_nameLabel.text = specifier.name ?: @"";
     }
 
     NSString *status = [specifier propertyForKey:@"axs_status"];
-    self.axs_statusLabel.text = [status isKindOfClass:[NSString class]] && status.length
+    self.axs_statusLabel.text = ([status isKindOfClass:[NSString class]] && status.length)
         ? status : @"未设置";
     [self.axs_statusLabel sizeToFit];
 }
@@ -97,34 +127,33 @@
     CGFloat h = CGRectGetHeight(self.contentView.bounds);
     if (w <= 0 || h <= 0) return;
 
-    const CGFloat side = 20.0;
-    const CGFloat infoVisual = 28.0; // 视觉图标尺寸
-    const CGFloat infoHit = 36.0;    // 按钮点击热区
-    const CGFloat infoRight = 12.0;  // 热区右缘距屏幕边
+    const CGFloat side = 16.0;        // 设备名距卡片左缘（iOS 标准 cell 内容边距）
+    const CGFloat infoVisual = 22.0;  // 原生 ⓘ 视觉直径（真机截图实测约 21.5pt）
+    const CGFloat infoHit = 36.0;     // 按钮点击热区
+    const CGFloat infoRight = 14.0;   // 热区右缘距 contentView 右缘
     const CGFloat gap = 10.0;
 
     // ⓘ 热区固定最右并垂直居中；图标在热区内居中（UIButton 自动处理 imageView）。
     self.axs_infoButton.frame = CGRectMake(w - infoRight - infoHit,
                                            (h - infoHit) / 2.0,
                                            infoHit, infoHit);
+    self.axs_infoButton.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    self.axs_infoButton.imageView.frame = CGRectMake((infoHit - infoVisual) / 2.0,
+                                                     (infoHit - infoVisual) / 2.0,
+                                                     infoVisual, infoVisual);
 
     // 状态文字在 ⓘ 热区左侧。
     CGFloat statusW = CGRectGetWidth(self.axs_statusLabel.bounds);
     CGFloat statusH = 20.0;
     CGFloat statusRight = infoRight + infoHit + gap;
     self.axs_statusLabel.frame = CGRectMake(w - statusRight - statusW,
-                                            (h - statusH) / 2.0,
-                                            statusW, statusH);
+                                           (h - statusH) / 2.0,
+                                           statusW, statusH);
 
-    // 设备名占据左侧到状态文字之间；super 已布局 textLabel，这里按可用宽度修正。
+    // 设备名占据左侧到状态文字之间；自控 label 垂直铺满，文字默认垂直居中。
     CGFloat textX = side;
     CGFloat textW = w - textX - statusRight - statusW - gap;
-    self.textLabel.frame = CGRectMake(textX, 0, MAX(textW, 40.0), h);
-    // 让图标视觉尺寸保持 28pt（按钮热区 36pt，imageView 居中）。
-    self.axs_infoButton.imageView.contentMode = UIViewContentModeScaleAspectFit;
-    self.axs_infoButton.imageView.frame = CGRectMake((infoHit - infoVisual) / 2.0,
-                                                     (infoHit - infoVisual) / 2.0,
-                                                     infoVisual, infoVisual);
+    self.axs_nameLabel.frame = CGRectMake(textX, 0, MAX(textW, 40.0), h);
 }
 
 @end

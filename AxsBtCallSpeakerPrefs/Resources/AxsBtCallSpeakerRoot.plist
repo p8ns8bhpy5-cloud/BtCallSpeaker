@@ -7,12 +7,12 @@
 	<key>items</key>
 	<array>
 
-		<!-- 第一组：仅一个总开关“启动”；接通后自动切换、贴耳自动听筒为内置默认行为，不再单独暴露开关。 -->
+		<!-- 第一组：仅一个总开关“启动”；说明文字在开关下方。接通后自动切换、贴耳自动听筒为内置默认行为，不再暴露开关。 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>该设备设置后，通话时自动免提，贴耳自动听筒。</string>
+			<string>设置后，通话自动免提，贴耳自动听筒。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -27,7 +27,7 @@
 			<true/>
 		</dict>
 
-		<!-- 第二组：我的设备。设备行由控制器在运行时动态插入到本组之后（见 RootListController）。 -->
+		<!-- 第二组：我的设备。header 左侧“我的设备”、右侧“已设置 X 台”由控制器动态叠加；设备行运行时插入到本组之后。 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -35,32 +35,12 @@
 			<string>axsDeviceGroup</string>
 			<key>label</key>
 			<string>我的设备</string>
-			<key>footerText</key>
-			<string>点设备或右侧 ⓘ，选择“启动”后该设备通话自动免提；“关闭”则恢复系统默认。</string>
 		</dict>
 
-		<!-- 第三组：诊断与日志（保留，便于真机回传问题）。 -->
+		<!-- 第三组：版本号（独立分组、无标题，仅用于确认安装版本）。 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>诊断与日志</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>查看运行日志</string>
-			<key>action</key>
-			<string>axs_btcs_openLog:</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>在 Filza 中打开日志</string>
-			<key>action</key>
-			<string>axs_btcs_openFilza:</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -70,7 +50,7 @@
 			<key>key</key>
 			<string>version</string>
 			<key>default</key>
-			<string>1.6.0</string>
+			<string>1.6.1</string>
 		</dict>
 
 	</array>
