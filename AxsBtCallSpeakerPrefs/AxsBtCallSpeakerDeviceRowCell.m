@@ -19,8 +19,8 @@
     if (self) {
         // 整行可点（由控制器重写 didSelectRowAtIndexPath 接管）；ⓘ 按钮单独消费点击。
         self.selectionStyle = UITableViewCellSelectionStyleDefault;
-        self.backgroundColor = [UIColor clearColor];
-        self.contentView.backgroundColor = [UIColor clearColor];
+        // 不手动设置 cell/contentView 背景：交给 PSTableCell + 系统卡片背景管理，
+        // 与真机验证稳定的 YinCamera 自定义 cell 一致，避免 clearColor 把白色卡片背景弄透明。
 
         // 关键：隐藏 PSTableCell 自带标题 label（textLabel / titleTextLabel / titleLabel），
         // 改用完全自控的 axs_nameLabel。避免 PS 在 refresh 时覆盖字体，或 modern layout

@@ -281,12 +281,36 @@ static void axs_rootLog(NSString *message) {
     return header;
 }
 
-/// 递归在 header 子树中查找文本等于 target 的 UILabel（系统 section 标题）。
+/// 判断 label 文本是否为“我的设备”（容忍首尾空白/富文本附带字符）。
+- (BOOL)axs_label:(UILabel *)label matchesHeaderTitle:(NSString *)target {
+    if (![label isKindOfClass:[UILabel class]] || target.length == 0) return NO;
+    NSString *text = [[label.text ?: @"" stringByTrimmingCharactersInSet:
+                      [NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    NSString *key = [target lowercaseString];
+    return [text isEqualToString:key] || [text containsString:key];
+}
+
+/// 优先取标准 UITableViewHeaderFooterView.textLabel，找不到再递归子树。
+- (UILabel *)axs_findTitleLabelInHeader:(UIView *)header {
+    if (![header isKindOfClass:[UIView class]]) return nil;
+    if ([header respondsToSelector:@selector(textLabel)]) {
+        @try {
+            id tl = [header valueForKey:@"textLabel"];
+            if ([tl isKindOfClass:[UILabel class]] &&
+                [self axs_label:(UILabel *)tl matchesHeaderTitle:kAxsDeviceHeaderTitle]) {
+                return (UILabel *)tl;
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    return [self axs_findLabelInView:header withText:kAxsDeviceHeaderTitle];
+}
+
+/// 递归在 header 子树中查找文本匹配 target 的 UILabel（系统 section 标题）。
 - (UILabel *)axs_findLabelInView:(UIView *)view withText:(NSString *)target {
     if (![view isKindOfClass:[UIView class]] || target.length == 0) return nil;
-    if ([view isKindOfClass:[UILabel class]]) {
-        UILabel *label = (UILabel *)view;
-        if ([label.text isEqualToString:target]) return label;
+    if ([view isKindOfClass:[UILabel class]] &&
+        [self axs_label:(UILabel *)view matchesHeaderTitle:target]) {
+        return (UILabel *)view;
     }
     for (UIView *sub in view.subviews) {
         UILabel *found = [self axs_findLabelInView:sub withText:target];
@@ -295,11 +319,55 @@ static void axs_rootLog(NSString *message) {
     return nil;
 }
 
+/// 计算系统标题相对其直接父视图的 leading 内边距。
+/// 用“标题左缩进多少，计数右缩进多少”的镜像约束，自适应 grouped/insetGrouped 与各机型，
+/// 不硬编码 pt（iPhone13 iOS17 实测标题距 header 左缘约 40pt，硬编码会在其它样式下错位）。
+- (CGFloat)axs_leadingInsetForTitle:(UILabel *)title inHeader:(UIView *)header {
+    if (![title isKindOfClass:[UILabel class]]) return 16.0;
+    UIView *container = title.superview;
+    if (![container isKindOfClass:[UIView class]]) container = header;
+
+    NSMutableArray<NSLayoutConstraint *> *all = [NSMutableArray arrayWithArray:container.constraints];
+    if (header != container) [all addObjectsFromArray:header.constraints];
+    for (NSLayoutConstraint *c in all) {
+        BOOL isLeading = (c.firstAttribute == NSLayoutAttributeLeading ||
+                          c.firstAttribute == NSLayoutAttributeLeft);
+        if (!isLeading) continue;
+        if (c.firstItem == title && c.secondItem == container && c.constant > 0 && c.constant < 80) {
+            return c.constant;
+        }
+        if (c.secondItem == title && c.firstItem == container && c.constant < 0 && -c.constant < 80) {
+            return -c.constant;
+        }
+    }
+    // 已布局时用 frame 兜底。
+    if (title.bounds.size.width > 1.0 && container.bounds.size.width > 1.0) {
+        CGFloat lead = CGRectGetMinX(title.frame) - CGRectGetMinX(container.bounds);
+        if (lead > 0 && lead < 80) return lead;
+    }
+    return 16.0; // 极端情况下的 grouped 标准兜底
+}
+
+/// 更新已存在计数 label 的 trailing 镜像约束常量（rebuild 后 header 已在屏时校正用）。
+- (void)axs_updateCountTrailingConstraintOnHeader:(UIView *)header
+                                            title:(UILabel *)title {
+    UILabel *count = (UILabel *)[header viewWithTag:kAxsHeaderCountTag];
+    if (!count || !title) return;
+    CGFloat inset = [self axs_leadingInsetForTitle:title inHeader:header];
+    UIView *container = count.superview ?: title.superview ?: header;
+    for (NSLayoutConstraint *c in container.constraints) {
+        if (c.firstItem == count && c.firstAttribute == NSLayoutAttributeTrailing &&
+            c.secondItem == container && c.secondAttribute == NSLayoutAttributeTrailing) {
+            c.constant = -inset;
+        }
+    }
+}
+
 - (void)axs_updateHeaderCountOnView:(UIView *)header {
     if (![header isKindOfClass:[UIView class]]) return;
 
     UILabel *count = (UILabel *)[header viewWithTag:kAxsHeaderCountTag];
-    UILabel *title = [self axs_findLabelInView:header withText:kAxsDeviceHeaderTitle];
+    UILabel *title = [self axs_findTitleLabelInHeader:header];
 
     // 非“我的设备”header：隐藏复用残留的计数 label。
     if (!title) {
@@ -307,12 +375,15 @@ static void axs_rootLog(NSString *message) {
         return;
     }
 
+    CGFloat leadInset = [self axs_leadingInsetForTitle:title inHeader:header];
+
     if (!count) {
         count = [[UILabel alloc] init];
         count.tag = kAxsHeaderCountTag;
         count.translatesAutoresizingMaskIntoConstraints = NO;
         count.textAlignment = NSTextAlignmentRight;
         count.numberOfLines = 1;
+        count.lineBreakMode = NSLineBreakByTruncatingTail;
         count.backgroundColor = [UIColor clearColor];
         // 直接复制系统标题的字体/颜色，保证与“我的设备”同字号同灰，原生一致。
         count.font = title.font ?: [UIFont systemFontOfSize:13.0];
@@ -322,11 +393,11 @@ static void axs_rootLog(NSString *message) {
         if (![container isKindOfClass:[UIView class]]) container = header;
         [container addSubview:count];
 
-        // 垂直对齐系统标题；右侧相对 header 右缘留 16pt（insetGrouped 卡片边距）；
+        // 垂直对齐系统标题；右侧镜像标题的 leading 内边距（左右对称、与下方 ⓘ 右缘对齐）；
         // 与左侧标题保持至少 12pt 间距，避免窄屏重叠。
         [NSLayoutConstraint activateConstraints:@[
             [count.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
-            [count.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-16.0],
+            [count.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-leadInset],
             [count.leadingAnchor constraintGreaterThanOrEqualToAnchor:title.trailingAnchor constant:12.0],
         ]];
     }
@@ -343,7 +414,7 @@ static void axs_rootLog(NSString *message) {
     return nil;
 }
 
-/// rebuild 后若 header 已在屏上，直接更新计数文本；未创建则等下次 viewForHeaderInSection 读取最新值。
+/// rebuild 后若 header 已在屏上，直接更新计数文本并校正镜像边距；未创建则等下次 viewForHeaderInSection。
 - (void)axs_refreshDeviceHeaderCount {
     @try {
         UITableView *tv = [self axs_tableView];
@@ -352,10 +423,12 @@ static void axs_rootLog(NSString *message) {
             UIView *hv = [tv headerViewForSection:s];
             if (!hv) continue;
             UILabel *count = (UILabel *)[hv viewWithTag:kAxsHeaderCountTag];
-            if (count) {
-                count.text = [NSString stringWithFormat:@"已设置 %lu 台",
-                              (unsigned long)self.axs_configuredCount];
-            }
+            if (!count) continue;
+            UILabel *title = [self axs_findTitleLabelInHeader:hv];
+            if (!title) continue;
+            count.text = [NSString stringWithFormat:@"已设置 %lu 台",
+                          (unsigned long)self.axs_configuredCount];
+            [self axs_updateCountTrailingConstraintOnHeader:hv title:title];
         }
     } @catch (__unused NSException *e) {}
 }
