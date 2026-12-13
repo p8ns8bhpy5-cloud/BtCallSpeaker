@@ -22,7 +22,7 @@ static NSString *const kAxsTUCallCenterResetNotification = @"TUCallCenterResetCa
 static NSString *const kAxsLogFileName = @"BtCallSpeaker.log";
 
 // 插件版本（与 control / Info.plist / build.yml 保持一致），启动日志打印以便真机核对实际运行版本。
-static NSString *const kAxsVersion = @"1.4.1";
+static NSString *const kAxsVersion = @"1.5.5";
 
 // 面板打开“选择蓝牙设备”页时 post，让常驻 SpringBoard 立即刷新实时连接缓存。
 static NSString *const kAxsRefreshDevicesNotification = @"com.axs.btcallspeaker.refresh-devices";
@@ -1060,10 +1060,32 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         @try {
+            // 先打印通话来源：微信走 CallKit 时 providerBundle=com.tencent.xin，
+            // 蜂窝电话为 com.apple.mobilephone / telephony，便于确认系统通道是否接管微信通话。
+            NSArray<NSString *> *sources = [self.callRoute axs_callSourceDescriptions];
+            if (sources.count) {
+                [self axs_log:[NSString stringWithFormat:@"TU 当前通话来源（%lu 路）：\n  %@",
+                                (unsigned long)sources.count,
+                                [sources componentsJoinedByString:@"\n  "]]];
+            } else {
+                [self axs_log:@"TU 当前通话来源：currentCalls 为空（可能通话未被 TUCallCenter 托管）。"];
+            }
             [self axs_log:[NSString stringWithFormat:@"TU 通话路由诊断：\n%@", [self.callRoute diagnosticDescription]]];
         } @catch (NSException *e) {
             [self axs_log:[NSString stringWithFormat:@"TU 诊断异常(已捕获): %@", e]];
         }
+    });
+    // 1.6s 再补一次来源 + 路由表：微信 CallKit 的 TU 通话对象/路由控制器可能更晚才就绪。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @try {
+            NSArray<NSString *> *sources = [self.callRoute axs_callSourceDescriptions];
+            if (sources.count) {
+                [self axs_log:[NSString stringWithFormat:@"TU 通话来源(1.6s)：\n  %@",
+                                [sources componentsJoinedByString:@"\n  "]]];
+            }
+            [self axs_log:[NSString stringWithFormat:@"TU 通话路由诊断(1.6s)：\n%@", [self.callRoute diagnosticDescription]]];
+        } @catch (__unused NSException *e) {}
     });
 }
 
@@ -1171,14 +1193,28 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     if (wantSpeaker) [self axs_configureSessionForSpeaker];
     else [self axs_configureSessionForEarpiece];
 
-    // 3) 实际未到位：强制 TU pickRoute（绕过“TU 已 picked 就跳过”的短路），对抗系统回拉。
+    // 3) 实际未到位：持续强制 TU pickRoute。
+    //    关键：微信等第三方 CallKit 通话的 HFP 协商窗口更长，系统会反复把路由拉回蓝牙；
+    //    旧逻辑在“TU 报告已 picked”时会短路跳过，但 AVAudioSession 实际输出仍在蓝牙，
+    //    导致来回横跳。这里用 alwaysPick（只要实际输出未到位就每次真正调用 pickRoute:），
+    //    调用方已用上面的 avOk 去重，不会空转。
     if ([self.callRoute tuAvailable] && [self.callRoute routeControllerReady]) {
         NSString *tuMessage = nil;
-        if (wantSpeaker) [self.callRoute forcePickSpeakerWithMessage:&tuMessage];
-        else [self.callRoute forcePickReceiverWithMessage:&tuMessage];
+        if (wantSpeaker) [self.callRoute alwaysPickSpeakerWithMessage:&tuMessage];
+        else [self.callRoute alwaysPickReceiverWithMessage:&tuMessage];
         if (tuMessage.length) [self axs_log:[NSString stringWithFormat:@"[%@] %@", tag, tuMessage]];
         self.lastOverrideAt = [NSDate date];
-    } else if (![self.callRoute tuAvailable]) {
+    } else if ([self.callRoute tuAvailable]) {
+        // TU 类可用但 routeController 尚未就绪（通话刚建立）：先用全局音频设备通道兜底，
+        // 再交给后续快速重试 / 守护在 routeController 就绪后 pick。
+        NSString *devMessage = nil;
+        BOOL devOk = [self.callRoute setGlobalOutputDeviceToSpeaker:wantSpeaker message:&devMessage];
+        if (devMessage.length) [self axs_log:[NSString stringWithFormat:@"[%@] routeController 未就绪，%@", tag, devMessage]];
+        if (!devOk) {
+            [self axs_log:[NSString stringWithFormat:@"[%@] routeController 尚未就绪，等待下一次重试。", tag]];
+        }
+        self.lastOverrideAt = [NSDate date];
+    } else {
         // TU 类在该进程完全不可用（极端注入进程）：回退进程内 override + UI 按钮兜底。
         [self axs_log:[NSString stringWithFormat:@"[%@] TUCallCenter 不可用，回退 AVAudioSession override + UI 兜底。", tag]];
         if (wantSpeaker) {
@@ -1189,9 +1225,6 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
             [self axs_forceEarpieceViaUIButton];
         }
         self.lastOverrideAt = [NSDate date];
-    } else {
-        // TU 可用但 routeController 尚未就绪：不刷 UI，交给后续快速重试 / 守护在就绪后 pick。
-        [self axs_log:[NSString stringWithFormat:@"[%@] routeController 尚未就绪，等待下一次重试。", tag]];
     }
 
     // 4) 0.35s 后仅做诊断记录（不做短路决策），便于从日志核对 TU 状态与实际输出是否一致。

@@ -43,6 +43,24 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)forcePickSpeakerWithMessage:(NSString * _Nullable * _Nullable)message;
 - (BOOL)forcePickReceiverWithMessage:(NSString * _Nullable * _Nullable)message;
 
+/// 微信等第三方 CallKit 通话的 HFP 协商窗口更长、系统反复回拉蓝牙。
+/// 与 forcePick 的区别：只要目标路由存在就每次都真正调用 pickRoute:，
+/// 不做“当前已是目标则跳过”的短路（调用方已用 AVAudioSession 实际输出做去重）。
+- (BOOL)alwaysPickSpeakerWithMessage:(NSString * _Nullable * _Nullable)message;
+- (BOOL)alwaysPickReceiverWithMessage:(NSString * _Nullable * _Nullable)message;
+
+/// 按路由 uniqueIdentifier 直接 pick（pickRouteWithUniqueIdentifier:），
+/// 作为 pickRoute: 对象传参之外的更底层通道，返回是否成功发起。
+- (BOOL)pickRouteWithUniqueIdentifier:(NSString *)uid message:(NSString * _Nullable * _Nullable)message;
+
+/// 备用全局音频输出设备通道：TUAudioDeviceController.setCurrentAudioOutputDeviceToDeviceWithUID:
+/// （XPC 到 callservicesd）。仅在 TURouteController 不可用时兜底，返回是否成功发起。
+- (BOOL)setGlobalOutputDeviceToSpeaker:(BOOL)speaker message:(NSString * _Nullable * _Nullable)message;
+
+/// 列出当前 TUCallCenter.currentCalls 的来源信息（provider bundleId/displayName/callUUID/connected），
+/// 用于真机日志区分蜂窝电话与微信等第三方 CallKit 通话。
+- (NSArray<NSString *> *)axs_callSourceDescriptions;
+
 /// 当前 pickedRoute 是否为内置扬声器 / 听筒（仅作诊断；实际音频输出以 AVAudioSession 为准）。
 - (BOOL)isSpeakerPicked;
 - (BOOL)isReceiverPicked;

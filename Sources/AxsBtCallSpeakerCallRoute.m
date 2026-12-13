@@ -293,6 +293,119 @@ static Class axs_cr_resolveCallCenterClass(NSString * _Nullable *outName) {
     return [self axs_pickSpeaker:NO force:YES message:message];
 }
 
+/// 微信等第三方 CallKit 通话 HFP 回拉更顽固：不做“已 picked 就跳过”的短路，
+/// 只要目标路由存在就每次真正 pickRoute:。调用方用 AVAudioSession 实际输出去重，不会空转。
+- (BOOL)axs_alwaysPickSpeaker:(BOOL)speaker message:(NSString * _Nullable * _Nullable)message {
+    NSMutableArray<NSString *> *log = [NSMutableArray array];
+    @try {
+        id rc = [self routeController];
+        if (!rc) {
+            [log addObject:@"TU routeController=nil（通话路由尚未就绪）"];
+            if (message) *message = [log componentsJoinedByString:@"\n"];
+            return NO;
+        }
+        id target = [self axs_targetRouteForSpeaker:speaker];
+        if (!target) {
+            [log addObject:[NSString stringWithFormat:@"未找到%@路由（routes=%lu）",
+                            speaker ? @"扬声器" : @"听筒", (unsigned long)[self axs_routes].count]];
+            if (message) *message = [log componentsJoinedByString:@"\n"];
+            return NO;
+        }
+        id picked = axs_cr_msg(rc, @selector(pickedRoute));
+        // 关键：即使 picked 已等于 target 也再次调用，对抗系统 HFP 协商把路由拉回蓝牙。
+        axs_cr_msgArg(rc, @selector(pickRoute:), target);
+        [log addObject:[NSString stringWithFormat:@"持续 pickRoute: → %@（切换前 picked=%@）",
+                        [self axs_routeDescription:target],
+                        picked ? [self axs_routeDescription:picked] : @"<nil>"]];
+        if (message) *message = [log componentsJoinedByString:@"\n"];
+        return YES;
+    } @catch (NSException *e) {
+        [log addObject:[NSString stringWithFormat:@"alwaysPick 异常: %@", e]];
+        if (message) *message = [log componentsJoinedByString:@"\n"];
+        return NO;
+    }
+}
+
+- (BOOL)alwaysPickSpeakerWithMessage:(NSString * _Nullable * _Nullable)message {
+    return [self axs_alwaysPickSpeaker:YES message:message];
+}
+
+- (BOOL)alwaysPickReceiverWithMessage:(NSString * _Nullable * _Nullable)message {
+    return [self axs_alwaysPickSpeaker:NO message:message];
+}
+
+- (BOOL)pickRouteWithUniqueIdentifier:(NSString *)uid message:(NSString * _Nullable * _Nullable)message {
+    if (uid.length == 0) return NO;
+    NSMutableArray<NSString *> *log = [NSMutableArray array];
+    @try {
+        id rc = [self routeController];
+        if (!rc || ![rc respondsToSelector:@selector(pickRouteWithUniqueIdentifier:)]) {
+            [log addObject:@"pickRouteWithUniqueIdentifier 不可用"];
+            if (message) *message = [log componentsJoinedByString:@"\n"];
+            return NO;
+        }
+        axs_cr_msgArg(rc, @selector(pickRouteWithUniqueIdentifier:), uid);
+        [log addObject:[NSString stringWithFormat:@"pickRouteWithUniqueIdentifier: %@", uid]];
+        if (message) *message = [log componentsJoinedByString:@"\n"];
+        return YES;
+    } @catch (NSException *e) {
+        [log addObject:[NSString stringWithFormat:@"pickRouteWithUID 异常: %@", e]];
+        if (message) *message = [log componentsJoinedByString:@"\n"];
+        return NO;
+    }
+}
+
+- (BOOL)setGlobalOutputDeviceToSpeaker:(BOOL)speaker message:(NSString * _Nullable * _Nullable)message {
+    NSMutableArray<NSString *> *log = [NSMutableArray array];
+    @try {
+        id center = [self callCenter];
+        id audioCtrl = center ? axs_cr_msg(center, @selector(audioDeviceController)) : nil;
+        if (!audioCtrl || ![audioCtrl respondsToSelector:@selector(setCurrentAudioOutputDeviceToDeviceWithUID:)]) {
+            [log addObject:@"TUAudioDeviceController 不可用"];
+            if (message) *message = [log componentsJoinedByString:@"\n"];
+            return NO;
+        }
+        // 扬声器/听筒的固定 UID（与 TURoute 报告一致：Speaker / Built-In Receiver）。
+        NSString *uid = speaker ? @"Speaker" : @"Built-In Receiver";
+        axs_cr_msgArg(audioCtrl, @selector(setCurrentAudioOutputDeviceToDeviceWithUID:), uid);
+        [log addObject:[NSString stringWithFormat:@"TUAudioDeviceController setOutput→%@(%@)",
+                        speaker ? @"扬声器" : @"听筒", uid]];
+        if (message) *message = [log componentsJoinedByString:@"\n"];
+        return YES;
+    } @catch (NSException *e) {
+        [log addObject:[NSString stringWithFormat:@"全局音频设备切换异常: %@", e]];
+        if (message) *message = [log componentsJoinedByString:@"\n"];
+        return NO;
+    }
+}
+
+- (NSArray<NSString *> *)axs_callSourceDescriptions {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    @try {
+        id center = [self callCenter];
+        if (!center) return out;
+        NSArray *calls = axs_cr_msg(center, @selector(currentCalls));
+        if (![calls isKindOfClass:[NSArray class]]) return out;
+        for (id call in calls) {
+            @try {
+                NSString *uuid = axs_cr_msg(call, @selector(callUUID));
+                NSString *name = axs_cr_msg(call, @selector(displayName));
+                id provider = axs_cr_msg(call, @selector(provider));
+                NSString *bundleId = provider ? axs_cr_msg(provider, @selector(bundleIdentifier)) : nil;
+                NSString *providerId = provider ? axs_cr_msg(provider, @selector(identifier)) : nil;
+                BOOL connected = axs_cr_msgBool(call, @selector(isConnected));
+                int status = 0;
+                if ([call respondsToSelector:@selector(callStatus)]) {
+                    status = (int)((NSInteger (*)(id, SEL))objc_msgSend)(call, @selector(callStatus));
+                }
+                [out addObject:[NSString stringWithFormat:@"call uuid=%@ name=%@ providerBundle=%@ providerId=%@ connected=%d status=%d",
+                                uuid ?: @"?", name ?: @"?", bundleId ?: @"<nil>", providerId ?: @"<nil>", connected, status]];
+            } @catch (__unused NSException *e) {}
+        }
+    } @catch (__unused NSException *e) {}
+    return out;
+}
+
 - (id)axs_pickedRoute {
     @try {
         id rc = [self routeController];
