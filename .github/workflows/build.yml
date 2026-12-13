@@ -153,12 +153,13 @@ jobs:
           fi
           for D in AxsBtCallSpeaker AxsBtCallSpeakerWX; do
             echo "=== $D 链接库（不应含 substrate/ellekit/libhooker）==="
-            otool -L "$DL/$D.dylib" | tee "/tmp/$D.libs"
-            if grep -qiE 'CydiaSubstrate|libellekit|libhooker|Substrate' "/tmp/$D.libs"; then
+            # 只取以 tab 开头的实际链接库行，排除首行文件路径（路径里含 MobileSubstrate 目录名会误报）。
+            otool -L "$DL/$D.dylib" | grep -E '^\s' | tee "/tmp/$D.libs"
+            if grep -qiE 'CydiaSubstrate|libellekit|libhooker|/Substrate\.framework|Substrate\.dylib' "/tmp/$D.libs"; then
               echo "::error::$D 强链了 substrate/ellekit，违反 NathanLR 约束"
               exit 1
             fi
-            if ! otool -L "$DL/$D.dylib" | grep -q 'AVFAudio'; then
+            if ! grep -q 'AVFAudio' "/tmp/$D.libs"; then
               echo "::error::$D 未链接 AVFAudio"
               exit 1
             fi
