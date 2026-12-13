@@ -15,6 +15,49 @@ static NSString *const kAxsNameKey = @"axs_name";
 static NSString *const kAxsStatusKey = @"axs_status";
 static NSString *const kAxsPolicySpeaker = @"speaker";
 
+#pragma mark - 面板生命周期诊断日志（写 BtCallSpeaker.prefs.log，全程 @try，绝不影响 UI）
+
+static NSString *axs_rootLogPath(void) {
+    NSString *home = NSHomeDirectory();
+    NSArray<NSString *> *candidates = @[
+        @"/var/mobile/Library/BtCallSpeaker.prefs.log",
+        @"/var/mobile/Media/BtCallSpeaker.prefs.log",
+        @"/var/mobile/BtCallSpeaker.prefs.log",
+        [home stringByAppendingPathComponent:@"Documents/BtCallSpeaker.prefs.log"],
+        [home stringByAppendingPathComponent:@"tmp/BtCallSpeaker.prefs.log"],
+    ];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in candidates) {
+        @try {
+            NSString *dir = [path stringByDeletingLastPathComponent];
+            [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            if (![fm fileExistsAtPath:path]) {
+                if (![[NSData data] writeToFile:path options:NSDataWritingAtomic error:nil]) continue;
+            }
+            NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
+            if (h) { [h closeFile]; return path; }
+        } @catch (__unused NSException *e) {}
+    }
+    return nil;
+}
+
+static void axs_rootLog(NSString *message) {
+    if (message.length == 0) return;
+    @try {
+        NSString *path = axs_rootLogPath();
+        if (path.length == 0) return;
+        NSString *line = [NSString stringWithFormat:@"[%@][Root] %@\n",
+                          [NSDateFormatter localizedStringFromDate:[NSDate date]
+                                                         dateStyle:NSDateFormatterNoStyle
+                                                         timeStyle:NSDateFormatterMediumStyle],
+                          message];
+        NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
+        [h seekToEndOfFile];
+        [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [h closeFile];
+    } @catch (__unused NSException *e) {}
+}
+
 #pragma mark - Root List Controller
 
 @interface AxsBtCallSpeakerRootListController ()
@@ -30,12 +73,15 @@ static NSString *const kAxsPolicySpeaker = @"speaker";
 - (NSMutableArray *)specifiers {
     if (!_specifiers) {
         // 与真机验证稳定的 v1.4.1 完全一致：只走 plist 原生加载，不重写 init/loadView。
+        axs_rootLog(@"specifiers getter：开始加载 Root.plist");
         _specifiers = [[self loadSpecifiersFromPlistName:@"AxsBtCallSpeakerRoot" target:self] mutableCopy];
+        axs_rootLog([NSString stringWithFormat:@"specifiers getter：加载完成，共 %lu 项", (unsigned long)_specifiers.count]);
     }
     return _specifiers;
 }
 
 - (void)viewDidLoad {
+    axs_rootLog(@"viewDidLoad 开始");
     [super viewDidLoad];
     self.title = @"蓝牙通话免提";
     self.navigationItem.title = @"蓝牙通话免提";
@@ -45,14 +91,18 @@ static NSString *const kAxsPolicySpeaker = @"speaker";
                                                                              target:self
                                                                              action:@selector(axs_refreshDevices)];
     self.navigationItem.rightBarButtonItem = refresh;
+    axs_rootLog(@"viewDidLoad 完成");
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    axs_rootLog(@"viewWillAppear 开始");
     // 此时 tableView 已完成首次加载，动态增删设备行安全（与 YinCamera 真机验证的时机一致）。
     [self axs_ensureBuiltinSwitches];
     [self axs_reloadDeviceData];
     [self axs_rebuildDeviceSection];
+    axs_rootLog([NSString stringWithFormat:@"viewWillAppear 完成：设备 %lu 台，设备行 %lu 个",
+                 (unsigned long)self.axs_devices.count, (unsigned long)self.axs_deviceSpecifiers.count]);
 }
 
 #pragma mark - 内置行为默认开启（UI 不再暴露开关，这里做一次幂等校正，兼容旧版存过 NO 的用户）
@@ -132,7 +182,10 @@ static NSString *const kAxsPolicySpeaker = @"speaker";
 - (void)axs_rebuildDeviceSection {
     @try {
         PSSpecifier *group = [self axs_deviceGroupSpecifier];
-        if (!group) return;
+        if (!group) {
+            axs_rootLog(@"rebuild：未找到 axsDeviceGroup，跳过");
+            return;
+        }
 
         // 1) 清理旧设备行（无论是否由本方法插入，按 axs_mac 标记识别，保证可重复调用）。
         NSMutableArray<PSSpecifier *> *oldRows = [NSMutableArray array];
@@ -143,6 +196,8 @@ static NSString *const kAxsPolicySpeaker = @"speaker";
             @try { [self removeSpecifier:s animated:NO]; } @catch (__unused NSException *e) {}
         }
         self.axs_deviceSpecifiers = [NSMutableArray array];
+        axs_rootLog([NSString stringWithFormat:@"rebuild：清理旧行 %lu 个，当前枚举设备 %lu 台",
+                     (unsigned long)oldRows.count, (unsigned long)self.axs_devices.count]);
 
         // 2) 构建新设备行。
         NSMutableArray<PSSpecifier *> *newRows = [NSMutableArray array];
@@ -204,7 +259,11 @@ static NSString *const kAxsPolicySpeaker = @"speaker";
         }
         [group setProperty:footer forKey:PSFooterTextGroupKey];
         @try { [self reloadSpecifier:group]; } @catch (__unused NSException *e) {}
-    } @catch (__unused NSException *e) {}
+        axs_rootLog([NSString stringWithFormat:@"rebuild：插入新行 %lu 个，已设置 %lu 台",
+                     (unsigned long)newRows.count, (unsigned long)configured]);
+    } @catch (NSException *e) {
+        axs_rootLog([NSString stringWithFormat:@"rebuild 异常：%@", e]);
+    }
 }
 
 #pragma mark - 自定义设备行：注入 ⓘ 点击回调（照搬 YinCamera 真机验证的 willDisplayCell 模式）
@@ -226,8 +285,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             rowCell.onInfoTapped = ^{
                 [weakSelf axs_presentDeviceSheetForMAC:mac name:name];
             };
+            static NSUInteger axs_loggedRows = 0;
+            if (axs_loggedRows < 3) {
+                axs_loggedRows++;
+                axs_rootLog([NSString stringWithFormat:@"willDisplayCell 设备行 #%lu：%@ (%@)",
+                             (unsigned long)indexPath.row, name, mac]);
+            }
         }
-    } @catch (__unused NSException *e) {}
+    } @catch (NSException *e) {
+        axs_rootLog([NSString stringWithFormat:@"willDisplayCell 异常：%@", e]);
+    }
 }
 
 #pragma mark - 设备行点击：整行 / ⓘ 都弹“启动 / 关闭”操作表
@@ -242,10 +309,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             [tableView deselectRowAtIndexPath:indexPath animated:YES];
             NSString *name = [spec propertyForKey:kAxsNameKey];
             if (![name isKindOfClass:[NSString class]]) name = @"";
+            axs_rootLog([NSString stringWithFormat:@"didSelect 设备行：%@ (%@)", name, mac]);
             [self axs_presentDeviceSheetForMAC:mac name:name];
             return;
         }
-    } @catch (__unused NSException *e) {}
+    } @catch (NSException *e) {
+        axs_rootLog([NSString stringWithFormat:@"didSelect 异常：%@", e]);
+    }
 
     if ([PSListController instancesRespondToSelector:_cmd]) {
         [super tableView:tableView didSelectRowAtIndexPath:indexPath];
@@ -270,6 +340,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)axs_presentDeviceSheetForMAC:(NSString *)mac name:(NSString *)name {
     if (mac.length == 0) return;
+    axs_rootLog([NSString stringWithFormat:@"弹出设备操作表：%@ (%@)", name, mac]);
     [AxsBtCallSpeakerUI axs_hapticLight];
 
     NSString *title = name.length ? name : mac;
@@ -327,6 +398,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
     self.axs_policies = policies;
     self.axs_names = names;
+    axs_rootLog([NSString stringWithFormat:@"设备策略已保存：%@ -> %@（%@）",
+                 mac, policy.length ? policy : @"<移除>", name]);
     [self axs_rebuildDeviceSection];
 
     [AxsBtCallSpeakerUI axs_showToast:policy.length ? @"已启动" : @"已关闭"];
