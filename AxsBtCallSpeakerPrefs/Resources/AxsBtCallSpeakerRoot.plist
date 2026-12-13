@@ -7,19 +7,18 @@
 	<key>items</key>
 	<array>
 
+		<!-- 第一组：仅一个总开关“启动”；接通后自动切换、贴耳自动听筒为内置默认行为，不再单独暴露开关。 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>功能开关</string>
 			<key>footerText</key>
-			<string>开启后，仅当下方勾选的蓝牙设备连接时，来电接通才会按所选方式切换音频；未勾选设备或未连蓝牙时保持系统默认。贴耳时自动切到听筒，拿开后恢复所选方式。蜂窝通话与微信语音/视频通话（经系统通话通道）均适用。</string>
+			<string>该设备设置后，通话时自动免提，贴耳自动听筒。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>启用蓝牙通话免提</string>
+			<string>启动</string>
 			<key>key</key>
 			<string>enabled</string>
 			<key>defaults</key>
@@ -27,43 +26,20 @@
 			<key>default</key>
 			<true/>
 		</dict>
+
+		<!-- 第二组：我的设备。设备行由控制器在运行时动态插入到本组之后（见 RootListController）。 -->
 		<dict>
 			<key>cell</key>
-			<string>PSSwitchCell</string>
+			<string>PSGroupCell</string>
+			<key>id</key>
+			<string>axsDeviceGroup</string>
 			<key>label</key>
-			<string>接通后自动切换</string>
-			<key>key</key>
-			<string>autoRoute</string>
-			<key>defaults</key>
-			<string>com.axs.btcallspeaker</string>
-			<key>default</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>贴耳自动切听筒</string>
-			<key>key</key>
-			<string>proximityToEarpiece</string>
-			<key>defaults</key>
-			<string>com.axs.btcallspeaker</string>
-			<key>default</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>选择蓝牙设备</string>
-			<key>action</key>
-			<string>axs_btcs_openDevices:</string>
-			<key>key</key>
-			<string>devicePolicies</string>
-			<key>defaults</key>
-			<string>com.axs.btcallspeaker</string>
+			<string>我的设备</string>
+			<key>footerText</key>
+			<string>点设备或右侧 ⓘ，选择“启动”后该设备通话自动免提；“关闭”则恢复系统默认。</string>
 		</dict>
 
+		<!-- 第三组：诊断与日志（保留，便于真机回传问题）。 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
@@ -94,7 +70,7 @@
 			<key>key</key>
 			<string>version</string>
 			<key>default</key>
-			<string>1.4.1</string>
+			<string>1.6.0</string>
 		</dict>
 
 	</array>
