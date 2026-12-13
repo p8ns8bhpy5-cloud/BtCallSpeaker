@@ -16,9 +16,8 @@
     self.title = @"蓝牙通话免提";
     self.navigationItem.title = @"蓝牙通话免提";
 
-    // 显式置空 specifiers，避免 PSListController 在空状态下访问 nil 数组；
-    // 同时隐藏其自带 tableView（不加载任何 plist specifier），避免拦截触摸或留空。
-    @try { self.specifiers = @[]; } @catch (__unused NSException *e) {}
+    // 不加载任何 plist specifier；隐藏 PSListController 自带 tableView，
+    // 避免它拦截触摸或在底部留空（实际界面由 HomeVC 子控制器承载）。
     self.tableView.hidden = YES;
 
     AxsBtCallSpeakerHomeViewController *home = [[AxsBtCallSpeakerHomeViewController alloc] init];
