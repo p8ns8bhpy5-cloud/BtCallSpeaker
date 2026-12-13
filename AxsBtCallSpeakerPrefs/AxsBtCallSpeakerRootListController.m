@@ -201,8 +201,10 @@ static void axs_rootLog(NSString *message) {
         axs_rootLog([NSString stringWithFormat:@"rebuild：清理旧行 %lu 个，当前枚举设备 %lu 台",
                      (unsigned long)oldRows.count, (unsigned long)self.axs_devices.count]);
 
-        // 2) 构建新设备行。
-        NSMutableArray<PSSpecifier *> *newRows = [NSMutableArray array];
+        // 2) 构建新设备行。已设置（启动）的排前面、未设置的排后面，同组内保持枚举原顺序（稳定排序），
+        //    方便一眼区分哪些设备已配置；点“启动/关闭”保存后 rebuild 会实时把该行移动到对应分组。
+        NSMutableArray<PSSpecifier *> *configuredRows = [NSMutableArray array];
+        NSMutableArray<PSSpecifier *> *unconfiguredRows = [NSMutableArray array];
         NSUInteger configured = 0;
         self.axs_configuredCount = 0;
         for (AxsBtCallSpeakerDeviceInfo *d in self.axs_devices) {
@@ -239,8 +241,15 @@ static void axs_rootLog(NSString *message) {
             [row setProperty:mac forKey:kAxsMacKey];
             [row setProperty:displayName forKey:kAxsNameKey];
             [row setProperty:status forKey:kAxsStatusKey];
-            [newRows addObject:row];
+            if (isSet) {
+                [configuredRows addObject:row];
+            } else {
+                [unconfiguredRows addObject:row];
+            }
         }
+        // 已设置在前、未设置在后，拼接成最终插入顺序。
+        NSMutableArray<PSSpecifier *> *newRows = [NSMutableArray arrayWithArray:configuredRows];
+        [newRows addObjectsFromArray:unconfiguredRows];
 
         // 3) 逐个插入到“我的设备”组之后（after 上一个，保持顺序；用 YinCamera 真机验证过的 API）。
         PSSpecifier *anchor = group;
