@@ -8,13 +8,18 @@
 #import <mach-o/dyld.h>
 #import <sys/sysctl.h>
 
-// 诊断版版本号（仅日志展示，不影响 control/CI 版本）。
-static NSString *const kAxsWXDiagVersion = @"1.7.0-beta2";
+// 微信版版本号（仅日志展示，不影响 control/CI 版本）。
+static NSString *const kAxsWXDiagVersion = @"1.7.0-33-wechat-speaker";
 static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
 
 // 私有 MPAVRoutingController 枚举总开关。
 // 该类为系统私有、跨进程 XPC，虽已按真实类型安全读取，仍保留开关以便在真机异常时一键关闭。
 static const BOOL kAxsWXEnableRoutingControllerDump = YES;
+
+// 微信通话免提守护参数。
+static const NSTimeInterval kAxsWXGuardInterval = 0.8;   // 守护轮询间隔
+static const NSTimeInterval kAxsWXMinOverrideGap = 0.4;  // 两次 override 最小间隔，避免抖动
+static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠正次数（约 128s），防止死循环
 
 @interface AxsBtCallSpeakerWXDiagnostic ()
 @property (nonatomic, strong) NSLock *logLock;
@@ -27,6 +32,16 @@ static const BOOL kAxsWXEnableRoutingControllerDump = YES;
 @property (nonatomic, assign) BOOL routingDumpLogged;
 @property (nonatomic, copy) NSString *lastRouteSignature;
 @property (nonatomic, assign) BOOL lastCallActive;
+
+// —— 微信通话免提控制 ——
+@property (nonatomic, assign) BOOL proximityMonitoring;   // 接近传感器是否启用
+@property (nonatomic, assign) BOOL proximityCovered;      // 当前是否贴耳
+@property (nonatomic, assign) BOOL proximityObserverInstalled;
+@property (nonatomic, assign) BOOL speakerForced;         // 当前是否已强制扬声器（用于日志去重）
+@property (nonatomic, assign) BOOL earpieceForced;        // 当前是否已强制听筒
+@property (nonatomic, assign) NSInteger guardCorrections;  // 本轮通话已纠正次数
+@property (nonatomic, strong) NSDate *lastOverrideAt;     // 上次 override 时间
+@property (nonatomic, copy) NSString *lockedMatchedName;  // 本轮通话命中的已设置蓝牙设备名（粘性）
 @end
 
 @implementation AxsBtCallSpeakerWXDiagnostic
@@ -106,6 +121,9 @@ static const BOOL kAxsWXEnableRoutingControllerDump = YES;
                name:AVAudioSessionMediaServicesWereResetNotification
              object:nil];
 
+    // 1.5) 贴耳接近传感器（仅在偏好开启时；微信进程内可收到 UIDevice 通知）。
+    [self axs_startProximityMonitoring];
+
     // 2) 启动基线只做公开 API 的 AVAudioSession 快照（微信自身也在用，安全）。
     //    私有 MPAVRoutingController 枚举与微信私有类方法枚举延后到“通话建立后”，
     //    避免在微信启动早期、音频子系统未就绪时触碰私有类导致闪退。
@@ -172,6 +190,10 @@ static const BOOL kAxsWXEnableRoutingControllerDump = YES;
         [self axs_log:@"★★★ 检测到微信通话/视频建立 ★★★"];
         self.sessionDumpLogged = NO;
         self.routingDumpLogged = NO;
+        self.guardCorrections = 0;
+        self.lockedMatchedName = nil;
+        self.speakerForced = NO;
+        self.earpieceForced = NO;
         [self axs_dumpAudioSession:@"通话建立"];
         [self axs_probeWeChatVoIPClasses];
         // 私有路由控制器枚举延迟 0.6s，等通话音频链路稳定后再做，避免在通话建立瞬间触碰私有类。
@@ -179,10 +201,17 @@ static const BOOL kAxsWXEnableRoutingControllerDump = YES;
                        dispatch_get_main_queue(), ^{
             [self axs_dumpRoutingController:@"通话建立"];
         });
+        // 通话建立后立即尝试一次免提（此时蓝牙 HFP 可能还在协商，守护会持续补）。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [self axs_routeGuardTick];
+        });
     } else if (!callActive && self.lastCallActive) {
         [self axs_log:@"★★★ 微信通话/视频结束 ★★★"];
         [self axs_dumpAudioSession:@"通话结束"];
         self.lastRouteSignature = nil;
+        // 通话结束：恢复系统默认路由，复位守护状态。
+        [self axs_restoreRouteAfterCallEnd];
     }
     self.lastCallActive = callActive;
 
@@ -198,7 +227,325 @@ static const BOOL kAxsWXEnableRoutingControllerDump = YES;
             });
             self.lastRouteSignature = sig;
         }
+        // 持续守护：对抗微信/系统在 HFP 协商窗口把路由拉回蓝牙。
+        [self axs_routeGuardTick];
     }
+}
+
+#pragma mark - 微信通话免提控制（蓝牙为触发，强制手机扬声器；贴耳回听筒）
+
+/// 读取布尔偏好（缺省默认值）。
+- (BOOL)axs_boolPref:(NSString *)key default:(BOOL)def {
+    @try {
+        NSDictionary *p = axs_btcallspeaker_readPreferences();
+        id v = p[key];
+        if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v boolValue];
+        if ([v isKindOfClass:[NSString class]]) return [(NSString *)v boolValue];
+    } @catch (__unused NSException *e) {}
+    return def;
+}
+
+/// 规范化设备名用于匹配：去空格/标点/大小写，只保留字母数字（中文保留）。
+- (NSString *)axs_normalizeName:(NSString *)raw {
+    if (![raw isKindOfClass:[NSString class]]) return @"";
+    NSMutableString *out = [NSMutableString stringWithCapacity:raw.length];
+    for (NSUInteger i = 0; i < raw.length; i++) {
+        unichar c = [raw characterAtIndex:i];
+        // 保留字母、数字、中文等非空白非标点字符；去掉空格、连字符、括号等。
+        if (![[NSCharacterSet whitespaceAndNewlineCharacterSet] characterIsMember:c] &&
+            ![[NSCharacterSet punctuationCharacterSet] characterIsMember:c]) {
+            [out appendFormat:@"%C", c];
+        }
+    }
+    return [out lowercaseString];
+}
+
+/// 当前 AVAudioSession 中所有蓝牙端口（HFP/A2DP/LE）的 portName，去重。
+- (NSArray<NSString *> *)axs_currentBluetoothPortNames {
+    NSMutableArray<AVAudioSessionPortDescription *> *ports = [NSMutableArray array];
+    @try {
+        AVAudioSession *s = [AVAudioSession sharedInstance];
+        [ports addObjectsFromArray:s.currentRoute.outputs];
+        [ports addObjectsFromArray:s.currentRoute.inputs];
+        [ports addObjectsFromArray:s.availableInputs];
+        id availOut = [s valueForKey:@"availableOutputs"];
+        if ([availOut isKindOfClass:[NSArray class]]) [ports addObjectsFromArray:availOut];
+    } @catch (__unused NSException *e) {}
+
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (AVAudioSessionPortDescription *p in ports) {
+        if (![p isKindOfClass:[AVAudioSessionPortDescription class]]) continue;
+        NSString *t = p.portType ?: @"";
+        BOOL isBT = [t isEqualToString:AVAudioSessionPortBluetoothHFP] ||
+                    [t isEqualToString:AVAudioSessionPortBluetoothA2DP] ||
+                    [t isEqualToString:AVAudioSessionPortBluetoothLE];
+        if (isBT && p.portName.length && ![names containsObject:p.portName]) {
+            [names addObject:p.portName];
+        }
+    }
+    return names;
+}
+
+/// 判断端口是否为蓝牙类型。
+- (BOOL)axs_isBluetoothPortType:(NSString *)t {
+    if (!t.length) return NO;
+    return [t isEqualToString:AVAudioSessionPortBluetoothHFP] ||
+           [t isEqualToString:AVAudioSessionPortBluetoothA2DP] ||
+           [t isEqualToString:AVAudioSessionPortBluetoothLE];
+}
+
+/// 命中“已设置”的蓝牙设备：返回命中的端口显示名（用于日志/粘性），未命中返回 nil。
+/// 匹配规则：当前蓝牙端口名 与 偏好 deviceNames 中任一显示名 规范化后相等或互相包含；
+/// 若只配置了一台设备，则降级为“任意蓝牙端口即命中”（覆盖端口名与面板名不一致）。
+- (NSString *)axs_matchConfiguredBluetoothDevice {
+    NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+    NSDictionary *policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : nil;
+    NSDictionary *names = [prefs[@"deviceNames"] isKindOfClass:[NSDictionary class]] ? prefs[@"deviceNames"] : nil;
+    if (policies.count == 0) return nil;
+
+    NSArray<NSString *> *portNames = [self axs_currentBluetoothPortNames];
+    if (portNames.count == 0) return nil;
+
+    // 收集所有已设置设备的显示名（deviceNames 的 value）。
+    NSMutableArray<NSString *> *configuredNames = [NSMutableArray array];
+    for (id key in policies) {
+        id nm = names[key];
+        if ([nm isKindOfClass:[NSString class]] && [(NSString *)nm length]) {
+            [configuredNames addObject:nm];
+        }
+    }
+
+    // 1) 名称精确/包含匹配。
+    for (NSString *portName in portNames) {
+        NSString *pn = [self axs_normalizeName:portName];
+        if (pn.length == 0) continue;
+        for (NSString *cfg in configuredNames) {
+            NSString *cn = [self axs_normalizeName:cfg];
+            if (cn.length == 0) continue;
+            if ([pn isEqualToString:cn] || [pn containsString:cn] || [cn containsString:pn]) {
+                return portName;
+            }
+        }
+    }
+
+    // 2) 只配置一台时降级：任意蓝牙端口都视为它（HFP 协商期端口名可能缺失/变化）。
+    if (policies.count == 1) {
+        return portNames.firstObject;
+    }
+    return nil;
+}
+
+- (BOOL)axs_isSpeakerOutputActive {
+    for (AVAudioSessionPortDescription *p in [AVAudioSession sharedInstance].currentRoute.outputs) {
+        if ([p.portType isEqualToString:AVAudioSessionPortBuiltInSpeaker]) return YES;
+    }
+    return NO;
+}
+
+- (BOOL)axs_isReceiverOutputActive {
+    for (AVAudioSessionPortDescription *p in [AVAudioSession sharedInstance].currentRoute.outputs) {
+        if ([p.portType isEqualToString:AVAudioSessionPortBuiltInReceiver]) return YES;
+    }
+    return NO;
+}
+
+/// 强制手机扬声器（微信进程内对微信自己的 AVAudioSession 操作）。
+/// 两路兜底：① AllowBluetooth+DefaultToSpeaker + override Speaker；
+/// ② 若实际输出仍停在蓝牙，去掉 AllowBluetooth（options:0）再 override，强制系统不把蓝牙作为通话输出。
+- (void)axs_forceSpeaker {
+    @try {
+        AVAudioSession *s = [AVAudioSession sharedInstance];
+
+        // 第一路：保留蓝牙输入，输出强制扬声器。
+        NSError *err = nil;
+        [s setCategory:AVAudioSessionCategoryPlayAndRecord
+                 mode:AVAudioSessionModeVoiceChat
+              options:AVAudioSessionCategoryOptionAllowBluetooth | AVAudioSessionCategoryOptionDefaultToSpeaker
+                error:&err];
+        if (err) [self axs_log:@"[免提] setCategory(扬声器-路1) 失败: %@", err];
+        [s setActive:YES error:nil];
+        NSError *ovErr = nil;
+        BOOL ok = [s overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&ovErr];
+        [self axs_log:@"[免提] 路1 override Speaker ok=%d err=%@ 当前输出=%@",
+                      ok, ovErr ?: @"无", [self axs_currentOutputSummary]];
+
+        // 0.5s 后验证；若仍非扬声器，走第二路（去 AllowBluetooth）。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @try {
+                if ([self axs_isSpeakerOutputActive]) {
+                    [self axs_log:@"[免提] 验证成功：实际输出已是手机扬声器 ✓"];
+                    return;
+                }
+                [self axs_log:@"[免提] 路1 后输出仍非扬声器（%@），尝试路2：去掉 AllowBluetooth 强制扬声器",
+                              [self axs_currentOutputSummary]];
+                AVAudioSession *s2 = [AVAudioSession sharedInstance];
+                NSError *e2 = nil;
+                [s2 setCategory:AVAudioSessionCategoryPlayAndRecord
+                         mode:AVAudioSessionModeVoiceChat
+                      options:AVAudioSessionCategoryOptionDefaultToSpeaker
+                        error:&e2];
+                if (e2) [self axs_log:@"[免提] setCategory(扬声器-路2) 失败: %@", e2];
+                [s2 setActive:YES error:nil];
+                NSError *ov2 = nil;
+                BOOL ok2 = [s2 overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&ov2];
+                [self axs_log:@"[免提] 路2 override Speaker ok=%d err=%@", ok2, ov2 ?: @"无"];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    [self axs_log:@"[免提] 路2 验证：扬声器=%d 听筒=%d 当前输出=%@",
+                                  [self axs_isSpeakerOutputActive], [self axs_isReceiverOutputActive],
+                                  [self axs_currentOutputSummary]];
+                });
+            } @catch (NSException *e) {
+                [self axs_log:@"[免提] 验证/路2 异常: %@", e];
+            }
+        });
+
+        self.lastOverrideAt = [NSDate date];
+        self.speakerForced = YES;
+        self.earpieceForced = NO;
+    } @catch (NSException *e) {
+        [self axs_log:@"[免提] forceSpeaker 异常: %@", e];
+    }
+}
+
+/// 当前输出端口摘要（日志用）。
+- (NSString *)axs_currentOutputSummary {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (AVAudioSessionPortDescription *p in [AVAudioSession sharedInstance].currentRoute.outputs) {
+        [parts addObject:[NSString stringWithFormat:@"%@(%@)", p.portType ?: @"?", p.portName ?: @"?"]];
+    }
+    return parts.count ? [parts componentsJoinedByString:@","] : @"<无输出>";
+}
+
+/// 贴耳回听筒：清除扬声器 override，让系统在贴耳时落到内置听筒。
+- (void)axs_forceEarpiece {
+    @try {
+        AVAudioSession *s = [AVAudioSession sharedInstance];
+        NSError *err = nil;
+        [s setCategory:AVAudioSessionCategoryPlayAndRecord
+                 mode:AVAudioSessionModeVoiceChat
+              options:0
+                error:&err];
+        if (err) [self axs_log:@"[听筒] setCategory(听筒) 失败: %@", err];
+        [s setActive:YES error:nil];
+        NSError *ovErr = nil;
+        BOOL ok = [s overrideOutputAudioPort:AVAudioSessionPortOverrideNone error:&ovErr];
+        if (!ok || ovErr) {
+            [self axs_log:@"[听筒] overrideOutputAudioPort(None) 失败 ok=%d err=%@", ok, ovErr];
+        } else {
+            [self axs_log:@"[听筒] 已切回听筒（override None，贴耳）"];
+        }
+        self.lastOverrideAt = [NSDate date];
+        self.earpieceForced = YES;
+        self.speakerForced = NO;
+    } @catch (NSException *e) {
+        [self axs_log:@"[听筒] forceEarpiece 异常: %@", e];
+    }
+}
+
+/// 通话结束：恢复系统默认路由。
+- (void)axs_restoreRouteAfterCallEnd {
+    @try {
+        AVAudioSession *s = [AVAudioSession sharedInstance];
+        NSError *err = nil;
+        [s overrideOutputAudioPort:AVAudioSessionPortOverrideNone error:&err];
+        if (err) [self axs_log:@"[恢复] overrideNone 失败: %@", err];
+        [s setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+        self.speakerForced = NO;
+        self.earpieceForced = NO;
+        self.guardCorrections = 0;
+        self.lockedMatchedName = nil;
+        [self axs_log:@"[恢复] 通话结束，已恢复系统默认音频路由。"];
+    } @catch (NSException *e) {
+        [self axs_log:@"[恢复] 异常: %@", e];
+    }
+}
+
+/// 守护 tick：通话中，命中已设置蓝牙则按“贴耳→听筒 / 拿开→扬声器”持续纠正。
+- (void)axs_routeGuardTick {
+    @try {
+        if (![self axs_boolPref:@"enabled" default:YES]) return;
+        if (![self axs_boolPref:@"autoRoute" default:YES]) return;
+        if (![self axs_boolPref:@"wechatSupport" default:YES]) return;
+        if (![self axs_isCallActive]) return;
+
+        // 命中已设置蓝牙设备（粘性：本轮通话一旦命中，即使 HFP 短暂协商消失也保持）。
+        NSString *matched = self.lockedMatchedName;
+        if (matched.length == 0) {
+            matched = [self axs_matchConfiguredBluetoothDevice];
+            if (matched.length) {
+                self.lockedMatchedName = matched;
+                [self axs_log:@"[触发] 命中已设置蓝牙设备：%@ → 微信通话自动免提", matched];
+            }
+        }
+        if (matched.length == 0) return; // 未连接已设置蓝牙，不干预
+
+        // 贴耳优先：贴耳时强制听筒；拿开时强制扬声器。
+        BOOL wantEarpiece = (self.proximityMonitoring && self.proximityCovered);
+        BOOL satisfied = wantEarpiece ? [self axs_isReceiverOutputActive] : [self axs_isSpeakerOutputActive];
+        if (satisfied) return;
+
+        // 最小间隔，避免与系统/微信抖动对抗时高频 override。
+        if (self.lastOverrideAt &&
+            [[NSDate date] timeIntervalSinceDate:self.lastOverrideAt] < kAxsWXMinOverrideGap) {
+            return;
+        }
+        if (self.guardCorrections >= kAxsWXMaxGuardCorrections) {
+            return;
+        }
+        self.guardCorrections++;
+        if (wantEarpiece) {
+            [self axs_log:@"[守护] 贴耳，纠正为听筒（第 %ld 次）", (long)self.guardCorrections];
+            [self axs_forceEarpiece];
+        } else {
+            [self axs_log:@"[守护] 拿开/免提，纠正为手机扬声器（第 %ld 次）", (long)self.guardCorrections];
+            [self axs_forceSpeaker];
+        }
+    } @catch (NSException *e) {
+        [self axs_log:@"routeGuardTick 异常: %@", e];
+    }
+}
+
+#pragma mark - 接近传感器（贴耳回听筒）
+
+- (void)axs_startProximityMonitoring {
+    if (![self axs_boolPref:@"proximityToEarpiece" default:YES]) {
+        [self axs_log:@"贴耳功能已关闭（proximityToEarpiece=0），不启用传感器。"];
+        return;
+    }
+    if (self.proximityMonitoring) return;
+    @try {
+        UIDevice *dev = [UIDevice currentDevice];
+        dev.proximityMonitoringEnabled = YES;
+        if (!dev.isProximityMonitoringEnabled) {
+            [self axs_log:@"贴耳：接近传感器在微信进程不可用（isProximityMonitoringEnabled=NO），跳过。"];
+            return;
+        }
+        self.proximityMonitoring = YES;
+        if (!self.proximityObserverInstalled) {
+            [[NSNotificationCenter defaultCenter] addObserver:self
+                                                     selector:@selector(axs_onProximityStateChanged:)
+                                                         name:UIDeviceProximityStateDidChangeNotification
+                                                       object:nil];
+            self.proximityObserverInstalled = YES;
+        }
+        [self axs_log:@"贴耳监控已启动，当前 proximityState=%d", dev.proximityState];
+    } @catch (NSException *e) {
+        [self axs_log:@"贴耳监控启动异常: %@", e];
+    }
+}
+
+- (void)axs_onProximityStateChanged:(NSNotification *)note {
+    @try {
+        BOOL covered = [UIDevice currentDevice].proximityState;
+        self.proximityCovered = covered;
+        [self axs_log:@"[贴耳] 状态变化 covered=%d", covered];
+        // 立即触发一次守护（贴耳→听筒，拿开→扬声器）。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self axs_routeGuardTick];
+        });
+    } @catch (__unused NSException *e) {}
 }
 
 - (BOOL)axs_isCallActive {
@@ -236,10 +583,11 @@ static const BOOL kAxsWXEnableRoutingControllerDump = YES;
         [self axs_log:@"[系统通知] AVAudioSessionRouteChange reason=%lu(%@) previousRoute=%@",
                       (unsigned long)reason, reasonText,
                       [self axs_routeDescriptionFromRoute:note.userInfo[AVAudioSessionRouteChangePreviousRouteKey]]];
-        // 通知到达时延迟一点点，等系统路由稳定后再快照。
+        // 通知到达时延迟一点点，等系统路由稳定后再快照 + 触发守护（对抗微信/系统回拉）。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [self axs_dumpAudioSession:[NSString stringWithFormat:@"通知后 reason=%@", reasonText]];
+            [self axs_routeGuardTick];
         });
     } @catch (NSException *e) {
         [self axs_log:@"routeChange 处理异常: %@", e];
