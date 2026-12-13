@@ -9,8 +9,12 @@
 #import <sys/sysctl.h>
 
 // 诊断版版本号（仅日志展示，不影响 control/CI 版本）。
-static NSString *const kAxsWXDiagVersion = @"1.7.0-beta1";
+static NSString *const kAxsWXDiagVersion = @"1.7.0-beta2";
 static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
+
+// 私有 MPAVRoutingController 枚举总开关。
+// 该类为系统私有、跨进程 XPC，虽已按真实类型安全读取，仍保留开关以便在真机异常时一键关闭。
+static const BOOL kAxsWXEnableRoutingControllerDump = YES;
 
 @interface AxsBtCallSpeakerWXDiagnostic ()
 @property (nonatomic, strong) NSLock *logLock;
@@ -49,35 +53,41 @@ static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
 #pragma mark - 启动
 
 - (void)axs_start {
-    @autoreleasepool {
-        [self axs_openLog];
-        [self axs_log:@"================ 微信路由诊断版 %@ 已注入 ================", kAxsWXDiagVersion];
-        [self axs_log:@"进程=%@ PID=%d 镜像=%s",
-                      [NSProcessInfo processInfo].processName ?: @"?",
-                      [NSProcessInfo processInfo].processIdentifier,
-                      _dyld_get_image_name(0) ?: "?"];
-        [self axs_log:@"Bundle=%@ 可执行=%@ iOS=%@ 机型=%@",
-                      [[NSBundle mainBundle] bundleIdentifier] ?: @"<nil>",
-                      [[NSBundle mainBundle] executablePath] ?: @"<nil>",
-                      [UIDevice currentDevice].systemVersion ?: @"?",
-                      [self axs_machineName]];
-        [self axs_log:@"日志文件(%lu 个可写): %@",
-                      (unsigned long)self.logPaths.count,
-                      self.logPaths.count ? [self.logPaths componentsJoinedByString:@" | "] : @"<所有候选路径均不可写>"];
-
-        // 配置快照（与主 dylib 同一偏好域）。
-        [self axs_logConfigSnapshot];
-
-        // 延迟到主 runloop 就绪后再做重活，避免 ctor 早期访问 AVAudioSession。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
+    // ctor 内只做一次延迟派发，所有文件/音频/私有类访问都等微信主界面起来后在主线程执行，
+    // 最大限度避免注入早期（dyld/启动阶段）触碰任何可能导致闪退的子系统。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @autoreleasepool {
             @try {
-                [self axs_install];
+                [self axs_bootstrap];
             } @catch (NSException *e) {
-                [self axs_log:@"axs_install 异常(已捕获): %@", e];
+                // 此时日志可能尚未打开，用 NSLog 兜底。
+                NSLog(@"[BtCallSpeakerWX] bootstrap 异常(已捕获): %@", e);
             }
-        });
-    }
+        }
+    });
+}
+
+- (void)axs_bootstrap {
+    [self axs_openLog];
+    [self axs_log:@"================ 微信路由诊断版 %@ 已注入 ================", kAxsWXDiagVersion];
+    [self axs_log:@"进程=%@ PID=%d 镜像=%s",
+                  [NSProcessInfo processInfo].processName ?: @"?",
+                  [NSProcessInfo processInfo].processIdentifier,
+                  _dyld_get_image_name(0) ?: "?"];
+    [self axs_log:@"Bundle=%@ 可执行=%@ iOS=%@ 机型=%@",
+                  [[NSBundle mainBundle] bundleIdentifier] ?: @"<nil>",
+                  [[NSBundle mainBundle] executablePath] ?: @"<nil>",
+                  [UIDevice currentDevice].systemVersion ?: @"?",
+                  [self axs_machineName]];
+    [self axs_log:@"日志文件(%lu 个可写): %@",
+                  (unsigned long)self.logPaths.count,
+                  self.logPaths.count ? [self.logPaths componentsJoinedByString:@" | "] : @"<所有候选路径均不可写>"];
+
+    // 配置快照（与主 dylib 同一偏好域）。
+    [self axs_logConfigSnapshot];
+
+    [self axs_install];
 }
 
 - (void)axs_install {
@@ -96,10 +106,10 @@ static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
                name:AVAudioSessionMediaServicesWereResetNotification
              object:nil];
 
-    // 2) 立即做一次完整快照（此时可能尚未通话，记录基线）。
+    // 2) 启动基线只做公开 API 的 AVAudioSession 快照（微信自身也在用，安全）。
+    //    私有 MPAVRoutingController 枚举与微信私有类方法枚举延后到“通话建立后”，
+    //    避免在微信启动早期、音频子系统未就绪时触碰私有类导致闪退。
     [self axs_dumpAudioSession:@"启动基线"];
-    [self axs_dumpRoutingController:@"启动基线"];
-    [self axs_probeWeChatVoIPClasses];
 
     // 3) 1.0s 轮询：检测通话建立/结束、路由签名变化，通话期间持续记录。
     self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
@@ -163,8 +173,12 @@ static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
         self.sessionDumpLogged = NO;
         self.routingDumpLogged = NO;
         [self axs_dumpAudioSession:@"通话建立"];
-        [self axs_dumpRoutingController:@"通话建立"];
         [self axs_probeWeChatVoIPClasses];
+        // 私有路由控制器枚举延迟 0.6s，等通话音频链路稳定后再做，避免在通话建立瞬间触碰私有类。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [self axs_dumpRoutingController:@"通话建立"];
+        });
     } else if (!callActive && self.lastCallActive) {
         [self axs_log:@"★★★ 微信通话/视频结束 ★★★"];
         [self axs_dumpAudioSession:@"通话结束"];
@@ -178,7 +192,10 @@ static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
         if (sig.length && ![sig isEqualToString:self.lastRouteSignature]) {
             [self axs_log:@"[路由变化] %@", sig];
             [self axs_dumpAudioSession:@"通话中路由变化"];
-            [self axs_dumpRoutingController:@"通话中路由变化"];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [self axs_dumpRoutingController:@"通话中路由变化"];
+            });
             self.lastRouteSignature = sig;
         }
     }
@@ -374,17 +391,12 @@ static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
 #pragma mark - MPAVRoutingController 系统路由面板背后的控制器（只读枚举）
 
 - (void)axs_dumpRoutingController:(NSString *)tag {
-    // MPAVRoutingController 枚举可能触发跨进程 XPC，放后台串行队列，避免阻塞微信主线程。
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        @try {
-            [self axs_dumpRoutingControllerOnBackground:tag];
-        } @catch (NSException *e) {
-            [self axs_log:@"dumpRoutingController 异常: %@", e];
-        }
-    });
-}
-
-- (void)axs_dumpRoutingControllerOnBackground:(NSString *)tag {
+    if (!kAxsWXEnableRoutingControllerDump) {
+        [self axs_log:@"──── MPAVRoutingController 快照【%@】：已被开关关闭 ────", tag];
+        return;
+    }
+    // 仅在通话建立后由主线程调用（见 axs_pollTick）。私有类初始化/枚举在主线程做，
+    // 避免后台线程与音频主 runloop 竞争；类型安全读取已修复，整体 @try 兜底。
     @try {
         Class cls = NSClassFromString(@"MPAVRoutingController");
         if (!cls) {
@@ -446,7 +458,10 @@ static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
             if ([controller respondsToSelector:@selector(pickedRoutes)]) {
                 NSArray *picked = [controller valueForKey:@"pickedRoutes"];
                 NSMutableArray *names = [NSMutableArray array];
-                for (id r in picked) [names addObject:[self axs_mpRouteName:r]];
+                for (id r in picked) {
+                    id nm = [self axs_mpRouteObject:r key:@"routeName"];
+                    [names addObject:[nm isKindOfClass:[NSString class]] ? nm : @"<无名>"];
+                }
                 [lines addObject:[NSString stringWithFormat:@"pickedRoutes: %@", names.count ? [names componentsJoinedByString:@", "] : @"<空>"]];
             }
         } @catch (__unused NSException *e) {}
@@ -478,32 +493,54 @@ static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
     NSMutableString *s = [NSMutableString string];
     if (index != NSNotFound) [s appendFormat:@"  [%lu] ", (unsigned long)index];
     [s appendFormat:@"class=%@", NSStringFromClass([route class])];
-    [s appendFormat:@" name=%@", [self axs_mpRouteName:route]];
-    [s appendFormat:@" UID=%@", [self axs_mpRouteValue:route key:@"routeUID"]];
-    [s appendFormat:@" type=%@", [self axs_mpRouteValue:route key:@"routeType"]];
-    [s appendFormat:@" subtype=%@", [self axs_mpRouteValue:route key:@"routeSubtype"]];
-    [s appendFormat:@" pickable=%@", [self axs_mpRouteValue:route key:@"isPickable"]];
-    [s appendFormat:@" picked=%@", [self axs_mpRouteValue:route key:@"isPicked"]];
-    [s appendFormat:@" airPlay=%@", [self axs_mpRouteValue:route key:@"isAirPlayRoute"]];
-    [s appendFormat:@" airpods=%@", [self axs_mpRouteValue:route key:@"isAirpodsRoute"]];
-    [s appendFormat:@" carPlay=%@", [self axs_mpRouteValue:route key:@"isCarplayRoute"]];
-    [s appendFormat:@" phoneLocal=%@", [self axs_mpRouteValue:route key:@"isPhoneLocalRoute"]];
+    // 注意：routeName/routeUID 是对象；routeType/routeSubtype 是 long long；
+    // isPickable/isPicked/isAirPlayRoute 等是 bool。必须按真实类型读取，
+    // 绝不能把基本类型当 id 用 %@ 打印（小整数会被当成野指针导致 EXC_BAD_ACCESS）。
+    [s appendFormat:@" name=%@", [self axs_mpRouteObject:route key:@"routeName"]];
+    [s appendFormat:@" UID=%@", [self axs_mpRouteObject:route key:@"routeUID"]];
+    [s appendFormat:@" type=%lld", [self axs_mpRouteInteger:route key:@"routeType"]];
+    [s appendFormat:@" subtype=%lld", [self axs_mpRouteInteger:route key:@"routeSubtype"]];
+    [s appendFormat:@" pickable=%d", [self axs_mpRouteBool:route key:@"isPickable"]];
+    [s appendFormat:@" picked=%d", [self axs_mpRouteBool:route key:@"isPicked"]];
+    [s appendFormat:@" airPlay=%d", [self axs_mpRouteBool:route key:@"isAirPlayRoute"]];
+    [s appendFormat:@" airpods=%d", [self axs_mpRouteBool:route key:@"isAirpodsRoute"]];
+    [s appendFormat:@" carPlay=%d", [self axs_mpRouteBool:route key:@"isCarplayRoute"]];
+    [s appendFormat:@" phoneLocal=%d", [self axs_mpRouteBool:route key:@"isPhoneLocalRoute"]];
     return s;
 }
 
-- (NSString *)axs_mpRouteName:(id)route {
-    id name = [self axs_mpRouteValue:route key:@"routeName"];
-    return [name isKindOfClass:[NSString class]] ? name : @"<无名称>";
-}
-
-- (id)axs_mpRouteValue:(id)route key:(NSString *)key {
+/// 仅用于对象类型属性（NSString/NSArray 等）。
+- (id)axs_mpRouteObject:(id)route key:(NSString *)key {
     @try {
         SEL sel = NSSelectorFromString(key);
         if ([route respondsToSelector:sel]) {
-            return ((id (*)(id, SEL))objc_msgSend)(route, sel);
+            id value = ((id (*)(id, SEL))objc_msgSend)(route, sel);
+            return value ?: @"<nil>";
         }
     } @catch (__unused NSException *e) {}
     return @"<n/a>";
+}
+
+/// 用于 long long / NSInteger 类型属性。
+- (long long)axs_mpRouteInteger:(id)route key:(NSString *)key {
+    @try {
+        SEL sel = NSSelectorFromString(key);
+        if ([route respondsToSelector:sel]) {
+            return ((long long (*)(id, SEL))objc_msgSend)(route, sel);
+        }
+    } @catch (__unused NSException *e) {}
+    return LLONG_MIN;
+}
+
+/// 用于 bool 类型属性。
+- (BOOL)axs_mpRouteBool:(id)route key:(NSString *)key {
+    @try {
+        SEL sel = NSSelectorFromString(key);
+        if ([route respondsToSelector:sel]) {
+            return ((BOOL (*)(id, SEL))objc_msgSend)(route, sel);
+        }
+    } @catch (__unused NSException *e) {}
+    return NO;
 }
 
 #pragma mark - 微信 VoIP 私有类探测（只看类是否存在，不 hook）
