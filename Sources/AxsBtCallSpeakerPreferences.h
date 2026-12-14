@@ -8,7 +8,8 @@ static NSString * const AxsBtCallSpeakerPreferencesDomain = @"com.axs.btcallspea
 static NSString * const AxsBtCallSpeakerPreferencesChanged = @"com.axs.btcallspeaker.preferences-changed";
 
 // 前向声明：定义在本文件末尾，writePreference 成功后调用以镜像到 /tmp 与微信沙盒。
-static inline NSArray<NSString *> *axs_btcallspeaker_mirrorConfig(NSDictionary *values);
+// 返回 @{@"written": 实际写入路径, @"kept": 空配置保护下保留的旧镜像路径}。
+static inline NSDictionary<NSString *, NSArray<NSString *> *> *axs_btcallspeaker_mirrorConfig(NSDictionary *values);
 
 static inline NSDictionary *axs_btcallspeaker_readPreferences(void) {
     NSString *path = axs_btcallspeaker_preferencesPath();
@@ -106,15 +107,21 @@ static inline NSArray<NSString *> *axs_btcallspeaker_wechatSandboxMirrorPaths(vo
 }
 
 // 把完整配置字典镜像到 /tmp 与所有微信沙盒 Documents。全程 @try，失败不影响主写入。
-// 返回成功写入的路径列表（供调用方写日志）。
-static inline NSArray<NSString *> *axs_btcallspeaker_mirrorConfig(NSDictionary *values) {
+// 防覆盖：若新配置为空字典（通常是 SpringBoard 启动早期 / cfprefsd 未就绪 / 全局偏好
+// 因沙盒不可读而返回空），保留目标位置已有的非空镜像，绝不用空配置覆盖好配置。
+// 返回 @{@"written": 实际写入路径, @"kept": 因空配置而保留的旧镜像路径}。
+static inline NSDictionary<NSString *, NSArray<NSString *> *> *axs_btcallspeaker_mirrorConfig(NSDictionary *values) {
     NSMutableArray<NSString *> *written = [NSMutableArray array];
-    if (![values isKindOfClass:[NSDictionary class]]) return written;
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    if (![values isKindOfClass:[NSDictionary class]]) {
+        return @{@"written": written, @"kept": kept};
+    }
+    BOOL emptyValues = (values.count == 0);
     @try {
         NSData *data = [NSPropertyListSerialization dataWithPropertyList:values
                                                                  format:NSPropertyListBinaryFormat_v1_0
                                                                 options:0 error:nil];
-        if (!data) return written;
+        if (!data) return @{@"written": written, @"kept": kept};
         NSFileManager *fm = [NSFileManager defaultManager];
 
         NSMutableArray<NSString *> *targets = [NSMutableArray array];
@@ -123,6 +130,14 @@ static inline NSArray<NSString *> *axs_btcallspeaker_mirrorConfig(NSDictionary *
 
         for (NSString *path in targets) {
             @try {
+                // 空配置保护：目标已有非空镜像时保留，不覆盖（避免启动早期空读毁掉好镜像）。
+                if (emptyValues) {
+                    NSDictionary *existing = [NSDictionary dictionaryWithContentsOfFile:path];
+                    if ([existing isKindOfClass:[NSDictionary class]] && existing.count > 0) {
+                        [kept addObject:path];
+                        continue;
+                    }
+                }
                 NSString *dir = [path stringByDeletingLastPathComponent];
                 [fm createDirectoryAtPath:dir withIntermediateDirectories:YES
                               attributes:@{NSFilePosixPermissions: @0777} error:nil];
@@ -133,5 +148,5 @@ static inline NSArray<NSString *> *axs_btcallspeaker_mirrorConfig(NSDictionary *
             } @catch (__unused NSException *e) {}
         }
     } @catch (__unused NSException *e) {}
-    return written;
+    return @{@"written": written, @"kept": kept};
 }

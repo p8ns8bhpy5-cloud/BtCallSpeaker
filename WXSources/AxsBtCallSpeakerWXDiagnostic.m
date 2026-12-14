@@ -9,7 +9,7 @@
 #import <sys/sysctl.h>
 
 // 微信版版本号（仅日志展示，不影响 control/CI 版本）。
-static NSString *const kAxsWXDiagVersion = @"1.7.0-37-wechat-speaker";
+static NSString *const kAxsWXDiagVersion = @"1.7.0-38-wechat-speaker";
 static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
 
 // 私有 MPAVRoutingController 枚举总开关。
@@ -55,6 +55,7 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
 @property (nonatomic, copy) NSString *axs_configSource;          // 最终命中的配置来源（日志用）
 @property (nonatomic, copy) NSString *axs_configSourceDetail;    // 各候选路径命中/失败明细（日志用）
 @property (nonatomic, assign) BOOL voipClassesProbed;            // 微信 VoIP 私有类/方法探测每进程只做一次
+@property (nonatomic, assign) NSInteger configHealToken;        // 通话中配置自愈代际：新通话使旧延迟块失效
 @end
 
 @implementation AxsBtCallSpeakerWXDiagnostic
@@ -141,8 +142,11 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
                name:UIApplicationDidBecomeActiveNotification
              object:nil];
 
-    // 1.5) 贴耳接近传感器改为“仅通话中按需开启”（见 axs_pollTick 通话建立/结束），
-    //      微信空闲时不启用硬件传感器，避免常驻耗电。
+    // 1.5) 贴耳接近传感器：微信启动后即常开（与 36 版一致）。
+    //      37 版曾改为“通话建立才开、结束即关”，真机出现贴耳不息屏/不切换；传感器本身
+    //      低功耗，且微信通话本就需要，为保证贴耳熄屏与路由切换稳定，恢复进程内常开。
+    //      省电主要靠自适应轮询降频（见下方 pollTimer），不再用传感器启停换取微小耗电。
+    [self axs_startProximityMonitoring];
 
     // 2) 启动基线只做公开 API 的 AVAudioSession 快照（微信自身也在用，安全）。
     //    私有 MPAVRoutingController 枚举与微信私有类方法枚举延后到“通话建立后”，
@@ -224,14 +228,21 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
         self.earpieceForced = NO;
         // 每通电话建立时强制重读配置（绕过 1s 缓存），确保用户刚在设置页改的设备策略立即生效。
         NSDictionary *callPrefs = [self axs_readConfigForce:YES];
+        NSUInteger callPolicyCount = [callPrefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]]
+                                      ? [(NSDictionary *)callPrefs[@"devicePolicies"] count] : 0;
         [self axs_log:@"通话建立时配置来源: %@（已设置设备 %lu 台）",
-                      self.axs_configSource ?: @"?",
-                      (unsigned long)([callPrefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]]
-                                      ? [(NSDictionary *)callPrefs[@"devicePolicies"] count] : 0)];
+                      self.axs_configSource ?: @"?", (unsigned long)callPolicyCount];
+        // 通话建立也打印各候选通道明细，消除“为何读到空”的日志盲区。
+        [self axs_log:@"通话建立配置通道明细: %@", self.axs_configSourceDetail ?: @"?"];
         [self axs_dumpAudioSession:@"通话建立"];
         [self axs_logBluetoothMatchDiagnostic];
-        // 接近传感器仅在通话中开启（空闲关闭，省电）；内部按 proximityToEarpiece 开关决定是否真正启用。
+        // 传感器进程内常开（install 已启动），这里幂等兜底，确保通话瞬间一定在监听。
         [self axs_startProximityMonitoring];
+        // 若通话建立时配置仍为空（SpringBoard 刚重启 / /tmp 被空镜像覆盖 / 沙盒未就绪），
+        // 启动通话内自愈：反复请求镜像并延迟重读，镜像到达后立即重新匹配并免提。
+        if (callPolicyCount == 0) {
+            [self axs_startConfigSelfHealForCall];
+        }
         // 微信 VoIP 私有类/方法在同一版本内不变，整个进程只探测一次，避免每通电话重复遍历。
         if (!self.voipClassesProbed) {
             self.voipClassesProbed = YES;
@@ -257,9 +268,10 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
         [self axs_log:@"★★★ 微信通话/视频结束 ★★★"];
         [self axs_dumpAudioSession:@"通话结束"];
         self.lastRouteSignature = nil;
-        // 通话结束：恢复系统默认路由，复位守护状态，并关闭接近传感器省电。
+        // 通话结束：恢复系统默认路由，复位守护状态。传感器保持进程内常开（不随通话关闭），
+        // 保证下一通电话贴耳熄屏/切换立即生效；同时递增代际，使本通电话未完成的自愈延迟块失效。
+        self.configHealToken++;
         [self axs_restoreRouteAfterCallEnd];
-        [self axs_stopProximityMonitoring];
     }
     self.lastCallActive = callActive;
 
@@ -407,6 +419,55 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
     } @catch (NSException *e) {
         [self axs_log:@"[配置] 请求镜像异常: %@", e];
     }
+}
+
+/// 通话建立时若设备策略为空，启动通话内自愈：周期性请 SpringBoard 重新镜像并强制重读，
+/// 覆盖“SpringBoard 刚重启 / cfprefsd 未就绪 / Darwin 通知丢失 / /tmp 被空镜像覆盖”等窗口。
+/// 一旦读到非空设备策略，立即重置粘性匹配并补一次蓝牙诊断 + 守护，让免提/贴耳自动补上。
+- (void)axs_startConfigSelfHealForCall {
+    self.configHealToken++;
+    NSInteger token = self.configHealToken;
+    __block BOOL healed = NO;   // 用 __block 标志在异步块间共享，避免写 enumerate 的 stop 悬空指针
+    __weak typeof(self) weakSelf = self;
+    [self axs_log:@"[配置自愈] 通话建立时设备策略为空，开始通话内自愈（最多 4 次，覆盖 SB 重启窗口）。"];
+    NSArray<NSNumber *> *delays = @[@0.8, @1.8, @3.2, @5.0];
+    [delays enumerateObjectsUsingBlock:^(NSNumber *delayNum, NSUInteger idx, BOOL *stop) {
+        (void)stop;
+        NSTimeInterval delay = delayNum.doubleValue;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) self = weakSelf;
+            if (!self || healed) return;
+            @try {
+                if (token != self.configHealToken) return; // 已进入下一通/通话已结束
+                if (![self axs_isCallActive]) return;
+                // 每次都请 SpringBoard 补镜像（它可能刚重启、观察者刚注册，Darwin 通知不持久）。
+                @try {
+                    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                        (__bridge CFStringRef)@"com.axs.btcallspeaker.request-config-mirror",
+                        NULL, NULL, YES);
+                } @catch (__unused NSException *e) {}
+                NSDictionary *p = [self axs_readConfigForce:YES];
+                NSUInteger n = [p[@"devicePolicies"] isKindOfClass:[NSDictionary class]]
+                    ? [(NSDictionary *)p[@"devicePolicies"] count] : 0;
+                [self axs_log:@"[配置自愈] 第 %lu/4 次重读（%.1fs）：来源=%@，已设置设备 %lu 台；明细=%@",
+                            (unsigned long)(idx + 1), delay,
+                            self.axs_configSource ?: @"?", (unsigned long)n,
+                            self.axs_configSourceDetail ?: @"?"];
+                if (n > 0) {
+                    // 镜像到达：重置本轮匹配状态，立即重新诊断并守护（免提/贴耳自动补上）。
+                    healed = YES;
+                    self.lockedMatchedName = nil;
+                    self.noMatchLoggedThisCall = NO;
+                    [self axs_log:@"[配置自愈] 已读到 %lu 台设备策略，立即重新匹配并守护。", (unsigned long)n];
+                    [self axs_logBluetoothMatchDiagnostic];
+                    [self axs_routeGuardTick];
+                }
+            } @catch (NSException *e) {
+                [self axs_log:@"[配置自愈] 第 %lu 次异常: %@", (unsigned long)(idx + 1), e];
+            }
+        });
+    }];
 }
 
 /// 读取布尔偏好（缺省默认值）。

@@ -91,6 +91,7 @@ static void axs_requestConfigMirrorDarwinCallback(CFNotificationCenterRef center
 @property (nonatomic, strong) NSTimer *wechatMonitorTimer;
 @property (nonatomic, assign) BOOL wechatCallActive;        // 微信侧检测到的通话状态（去重）
 @property (nonatomic, assign) BOOL wechatDiagnosticsLogged;
+@property (nonatomic, assign) BOOL bootMirrorDone;           // 启动延迟镜像是否已读到非空偏好并完成
 @end
 
 @implementation AxsBtCallSpeakerManager
@@ -184,22 +185,23 @@ static void axs_requestConfigMirrorDarwinCallback(CFNotificationCenterRef center
 - (void)axs_install {
     // 启动即镜像一次当前配置到 /tmp 与微信沙盒：/tmp 重启会清空，SpringBoard 常驻负责重建，
     // 保证微信进程在用户尚未打开设置页时也能读到最新设备策略。
-    @try {
-        NSDictionary *bootPrefs = axs_btcallspeaker_readPreferences();
-        NSArray<NSString *> *mirrored = axs_btcallspeaker_mirrorConfig(bootPrefs);
-        [self axs_log:[NSString stringWithFormat:@"启动配置镜像到 %lu 个共享位置：%@",
-                        (unsigned long)mirrored.count,
-                        mirrored.count ? [mirrored componentsJoinedByString:@" | "] : @"<无>"]];
-    } @catch (NSException *e) {
-        [self axs_log:[NSString stringWithFormat:@"启动配置镜像异常(已捕获): %@", e]];
-    }
+    [self axs_mirrorAndLogWithReason:@"启动配置镜像"];
+
+    // 跨进程配置镜像请求观察者必须无条件安装（与总开关解耦）：即使 enabled=0 或启动早期
+    // 误判为关闭，微信进程的自愈镜像请求也必须有人响应，否则微信会一直读到空配置。
+    [self axs_installConfigMirrorObserver];
+
+    // SpringBoard 启动早期 cfprefsd/全局偏好可能尚未就绪（真机日志显示最长约 10s 内
+    // readPreferences 短暂返回空）。空配置保护不会覆盖旧镜像，这里再延迟重试，直到读到
+    // 非空偏好后把好配置稳定镜像到 /tmp，避免微信在 SB 刚重启后立刻打电话时读到空。
+    [self axs_scheduleBootMirrorRetryWithDelay:1.0 attempt:1];
 
     BOOL enabled = [[AxsBtCallSpeakerConfig axs_btcallspeaker_shared] axs_btcallspeaker_isEnabled];
     BOOL autoRoute = [self axs_boolConfig:@"autoRoute" default:YES];
     [self axs_log:[NSString stringWithFormat:@"配置 enabled=%d autoRoute=%d", enabled, autoRoute]];
 
     if (!enabled) {
-        [self axs_log:@"总开关关闭，仅写诊断日志，不安装监听。"];
+        [self axs_log:@"总开关关闭，仅写诊断日志，不安装通话监听（配置镜像观察者仍保留，供微信自愈）。"];
         return;
     }
 
@@ -374,40 +376,89 @@ static void axs_requestConfigMirrorDarwinCallback(CFNotificationCenterRef center
                                     (__bridge CFStringRef)kAxsRefreshDevicesNotification,
                                     NULL,
                                     CFNotificationSuspensionBehaviorDeliverImmediately);
+    // 注意：request-config-mirror 观察者在 axs_install 开头无条件安装（见 axs_installConfigMirrorObserver），
+    // 不随 enabled 开关卸载，保证总开关关闭/启动误判窗口内微信仍能请求到配置镜像。
+}
 
-    // 微信进程读不到配置时请求重新镜像（Darwin 跨进程）。
-    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-                                    (__bridge const void *)self,
-                                    axs_requestConfigMirrorDarwinCallback,
-                                    CFSTR("com.axs.btcallspeaker.request-config-mirror"),
-                                    NULL,
-                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+/// 无条件安装“微信请求重新镜像”Darwin 观察者（与总开关解耦）。
+- (void)axs_installConfigMirrorObserver {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                        (__bridge const void *)self,
+                                        axs_requestConfigMirrorDarwinCallback,
+                                        CFSTR("com.axs.btcallspeaker.request-config-mirror"),
+                                        NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+    });
+}
+
+/// 读当前偏好并镜像到 /tmp 与微信沙盒，统一记录写入/保留明细（空配置保护会保留旧镜像）。
+- (void)axs_mirrorAndLogWithReason:(NSString *)reason {
+    @try {
+        NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+        NSDictionary *result = axs_btcallspeaker_mirrorConfig(prefs);
+        NSArray *written = [result[@"written"] isKindOfClass:[NSArray class]] ? result[@"written"] : @[];
+        NSArray *kept = [result[@"kept"] isKindOfClass:[NSArray class]] ? result[@"kept"] : @[];
+        NSMutableString *msg = [NSMutableString stringWithFormat:@"%@：写入 %lu 个位置",
+                                reason, (unsigned long)written.count];
+        if (written.count) {
+            [msg appendFormat:@" %@", [written componentsJoinedByString:@" | "]];
+        }
+        if (kept.count) {
+            [msg appendFormat:@"；空配置保护保留旧镜像 %lu 个：%@",
+             (unsigned long)kept.count, [kept componentsJoinedByString:@" | "]];
+        }
+        if (!written.count && !kept.count) {
+            [msg appendString:@"（无可用目标，可能权限不足）"];
+        }
+        [self axs_log:msg];
+    } @catch (NSException *e) {
+        [self axs_log:[NSString stringWithFormat:@"%@异常(已捕获): %@", reason, e]];
+    }
 }
 
 - (void)axs_onRequestConfigMirror {
-    @try {
-        NSDictionary *prefs = axs_btcallspeaker_readPreferences();
-        NSArray<NSString *> *written = axs_btcallspeaker_mirrorConfig(prefs);
-        [self axs_log:[NSString stringWithFormat:@"收到微信镜像请求，已重新镜像到 %lu 个位置：%@",
-                        (unsigned long)written.count,
-                        written.count ? [written componentsJoinedByString:@" | "] : @"<无>"]];
-    } @catch (NSException *e) {
-        [self axs_log:[NSString stringWithFormat:@"响应微信镜像请求异常(已捕获): %@", e]];
-    }
+    [self axs_mirrorAndLogWithReason:@"收到微信镜像请求，已重新镜像"];
+}
+
+/// SB 启动后 cfprefsd/全局偏好可能短暂未就绪，readPreferences 返回空。递归延迟重试，
+/// 一旦读到非空配置即镜像并停止；空读取时 mirrorConfig 的空配置保护会保留旧镜像不被破坏。
+- (void)axs_scheduleBootMirrorRetryWithDelay:(NSTimeInterval)delay attempt:(NSUInteger)attempt {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self || self.bootMirrorDone) return;
+        @try {
+            NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+            if ([prefs isKindOfClass:[NSDictionary class]] && prefs.count > 0) {
+                self.bootMirrorDone = YES;
+                [self axs_mirrorAndLogWithReason:
+                    [NSString stringWithFormat:@"启动延迟镜像(第%lu次/%.0fs，偏好已就绪)",
+                     (unsigned long)attempt, delay]];
+                return;
+            }
+            [self axs_log:[NSString stringWithFormat:
+                           @"启动延迟镜像(第%lu次/%.0fs)：偏好仍为空，保留现有镜像并继续重试。",
+                           (unsigned long)attempt, delay]];
+            // 递增退避：1 → 2 → 4 → 8 秒，最多 4 次（覆盖真机观测到的约 10s 就绪窗口）。
+            if (attempt < 4) {
+                [self axs_scheduleBootMirrorRetryWithDelay:delay * 2.0 attempt:attempt + 1];
+            } else {
+                [self axs_log:@"启动延迟镜像：已达最大重试次数仍读到空偏好，等待微信请求或偏好变更触发镜像。"];
+            }
+        } @catch (NSException *e) {
+            [self axs_log:[NSString stringWithFormat:@"启动延迟镜像(第%lu次)异常(已捕获): %@",
+                           (unsigned long)attempt, e]];
+        }
+    });
 }
 
 - (void)axs_onPreferencesChanged:(NSNotification *)note {
     // 偏好变更（总开关 / 自动切换 / 设备策略）均由各读取点实时生效。
     // 额外职责：面板写入后把最新配置镜像到 /tmp 与微信沙盒，供微信进程读取（微信沙盒读不到全局偏好）。
-    @try {
-        NSDictionary *prefs = axs_btcallspeaker_readPreferences();
-        NSArray<NSString *> *written = axs_btcallspeaker_mirrorConfig(prefs);
-        [self axs_log:[NSString stringWithFormat:@"偏好变更，已镜像配置到 %lu 个共享位置：%@",
-                        (unsigned long)written.count,
-                        written.count ? [written componentsJoinedByString:@" | "] : @"<无（可能权限不足，微信将走 /tmp 或沙盒兜底）>"]];
-    } @catch (NSException *e) {
-        [self axs_log:[NSString stringWithFormat:@"偏好变更镜像异常(已捕获): %@", e]];
-    }
+    [self axs_mirrorAndLogWithReason:@"偏好变更，已镜像配置"];
 }
 
 - (void)axs_onRefreshDevicesRequest {
