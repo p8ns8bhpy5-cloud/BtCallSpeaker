@@ -46,6 +46,21 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
     });
 }
 
+// Darwin 通知回调（跨进程）：微信进程读不到配置时请求 SpringBoard 重新镜像。
+static void axs_requestConfigMirrorDarwinCallback(CFNotificationCenterRef center,
+                                                  void *observer,
+                                                  CFStringRef name,
+                                                  const void *object,
+                                                  CFDictionaryRef userInfo) {
+    id mgr = (__bridge id)observer;
+    if (!mgr) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([mgr respondsToSelector:@selector(axs_onRequestConfigMirror)]) {
+            [mgr performSelector:@selector(axs_onRequestConfigMirror)];
+        }
+    });
+}
+
 @interface AxsBtCallSpeakerManager () <CXCallObserverDelegate>
 @property (nonatomic, strong) NSFileHandle *logHandle;
 @property (nonatomic, strong) NSLock *logLock;
@@ -167,6 +182,18 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
 }
 
 - (void)axs_install {
+    // 启动即镜像一次当前配置到 /tmp 与微信沙盒：/tmp 重启会清空，SpringBoard 常驻负责重建，
+    // 保证微信进程在用户尚未打开设置页时也能读到最新设备策略。
+    @try {
+        NSDictionary *bootPrefs = axs_btcallspeaker_readPreferences();
+        NSArray<NSString *> *mirrored = axs_btcallspeaker_mirrorConfig(bootPrefs);
+        [self axs_log:[NSString stringWithFormat:@"启动配置镜像到 %lu 个共享位置：%@",
+                        (unsigned long)mirrored.count,
+                        mirrored.count ? [mirrored componentsJoinedByString:@" | "] : @"<无>"]];
+    } @catch (NSException *e) {
+        [self axs_log:[NSString stringWithFormat:@"启动配置镜像异常(已捕获): %@", e]];
+    }
+
     BOOL enabled = [[AxsBtCallSpeakerConfig axs_btcallspeaker_shared] axs_btcallspeaker_isEnabled];
     BOOL autoRoute = [self axs_boolConfig:@"autoRoute" default:YES];
     [self axs_log:[NSString stringWithFormat:@"配置 enabled=%d autoRoute=%d", enabled, autoRoute]];
@@ -347,10 +374,40 @@ static void axs_refreshDevicesDarwinCallback(CFNotificationCenterRef center,
                                     (__bridge CFStringRef)kAxsRefreshDevicesNotification,
                                     NULL,
                                     CFNotificationSuspensionBehaviorDeliverImmediately);
+
+    // 微信进程读不到配置时请求重新镜像（Darwin 跨进程）。
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                    (__bridge const void *)self,
+                                    axs_requestConfigMirrorDarwinCallback,
+                                    CFSTR("com.axs.btcallspeaker.request-config-mirror"),
+                                    NULL,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+}
+
+- (void)axs_onRequestConfigMirror {
+    @try {
+        NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+        NSArray<NSString *> *written = axs_btcallspeaker_mirrorConfig(prefs);
+        [self axs_log:[NSString stringWithFormat:@"收到微信镜像请求，已重新镜像到 %lu 个位置：%@",
+                        (unsigned long)written.count,
+                        written.count ? [written componentsJoinedByString:@" | "] : @"<无>"]];
+    } @catch (NSException *e) {
+        [self axs_log:[NSString stringWithFormat:@"响应微信镜像请求异常(已捕获): %@", e]];
+    }
 }
 
 - (void)axs_onPreferencesChanged:(NSNotification *)note {
-    // 偏好变更（总开关 / 自动切换 / 设备策略）均由各读取点实时生效，无需额外同步。
+    // 偏好变更（总开关 / 自动切换 / 设备策略）均由各读取点实时生效。
+    // 额外职责：面板写入后把最新配置镜像到 /tmp 与微信沙盒，供微信进程读取（微信沙盒读不到全局偏好）。
+    @try {
+        NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+        NSArray<NSString *> *written = axs_btcallspeaker_mirrorConfig(prefs);
+        [self axs_log:[NSString stringWithFormat:@"偏好变更，已镜像配置到 %lu 个共享位置：%@",
+                        (unsigned long)written.count,
+                        written.count ? [written componentsJoinedByString:@" | "] : @"<无（可能权限不足，微信将走 /tmp 或沙盒兜底）>"]];
+    } @catch (NSException *e) {
+        [self axs_log:[NSString stringWithFormat:@"偏好变更镜像异常(已捕获): %@", e]];
+    }
 }
 
 - (void)axs_onRefreshDevicesRequest {

@@ -9,7 +9,7 @@
 #import <sys/sysctl.h>
 
 // 微信版版本号（仅日志展示，不影响 control/CI 版本）。
-static NSString *const kAxsWXDiagVersion = @"1.7.0-35-wechat-speaker";
+static NSString *const kAxsWXDiagVersion = @"1.7.0-36-wechat-speaker";
 static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
 
 // 私有 MPAVRoutingController 枚举总开关。
@@ -43,6 +43,10 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
 @property (nonatomic, strong) NSDate *lastOverrideAt;     // 上次 override 时间
 @property (nonatomic, copy) NSString *lockedMatchedName;  // 本轮通话命中的已设置蓝牙设备名（粘性）
 @property (nonatomic, assign) BOOL noMatchLoggedThisCall; // 本轮通话是否已记录过“未命中蓝牙”原因
+@property (nonatomic, strong) NSDictionary *axs_cachedConfig;   // 多级读取后的配置缓存
+@property (nonatomic, strong) NSDate *axs_configCachedAt;        // 缓存时间（1s 内复用，避免高频文件 IO）
+@property (nonatomic, copy) NSString *axs_configSource;          // 最终命中的配置来源（日志用）
+@property (nonatomic, copy) NSString *axs_configSourceDetail;    // 各候选路径命中/失败明细（日志用）
 @end
 
 @implementation AxsBtCallSpeakerWXDiagnostic
@@ -150,7 +154,9 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
 
 - (void)axs_logConfigSnapshot {
     @try {
-        NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+        NSDictionary *prefs = [self axs_readConfigForce:YES];
+        [self axs_log:@"配置读取来源: %@", self.axs_configSource ?: @"?"];
+        [self axs_log:@"配置通道明细: %@", self.axs_configSourceDetail ?: @"?"];
         id enabled = prefs[@"enabled"];
         id autoRoute = prefs[@"autoRoute"];
         id wechatSupport = prefs[@"wechatSupport"];
@@ -176,7 +182,9 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
         if (policyLines.count) {
             [self axs_log:@"设备策略:\n%@", [policyLines componentsJoinedByString:@"\n"]];
         } else {
-            [self axs_log:@"设备策略为空（尚未在设置页勾选任何设备）。"];
+            [self axs_log:@"设备策略为空（尚未在设置页勾选任何设备，或微信进程暂时读不到镜像）。"];
+            // 读不到策略时，请 SpringBoard 补镜像一次（可能是 /tmp 被清空或装完未注销）。
+            [self axs_requestConfigMirrorFromSpringBoard];
         }
     } @catch (NSException *e) {
         [self axs_log:@"读取偏好异常: %@", e];
@@ -197,6 +205,12 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
         self.noMatchLoggedThisCall = NO;
         self.speakerForced = NO;
         self.earpieceForced = NO;
+        // 每通电话建立时强制重读配置（绕过 1s 缓存），确保用户刚在设置页改的设备策略立即生效。
+        NSDictionary *callPrefs = [self axs_readConfigForce:YES];
+        [self axs_log:@"通话建立时配置来源: %@（已设置设备 %lu 台）",
+                      self.axs_configSource ?: @"?",
+                      (unsigned long)([callPrefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]]
+                                      ? [(NSDictionary *)callPrefs[@"devicePolicies"] count] : 0)];
         [self axs_dumpAudioSession:@"通话建立"];
         [self axs_logBluetoothMatchDiagnostic];
         [self axs_probeWeChatVoIPClasses];
@@ -244,10 +258,111 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
 
 #pragma mark - 微信通话免提控制（蓝牙为触发，强制手机扬声器；贴耳回听筒）
 
+/// 微信进程专用多级配置读取。
+/// 背景：微信沙盒进程读不到 /var/mobile/Library/Preferences/com.axs.btcallspeaker.plist，
+/// cfprefsd 跨域 NSUserDefaults 也可能返回空；面板/SpringBoard 会把配置镜像到 /tmp 与微信沙盒。
+/// 优先级：全局 plist → /tmp 镜像 → 微信沙盒 Documents 镜像 → 微信沙盒 Library/Preferences → NSUserDefaults。
+/// 带 1s 缓存（通话建立时用 force 强制刷新），并记录每个候选的命中/失败明细供日志定位。
+- (NSDictionary *)axs_readConfigForce:(BOOL)force {
+    if (!force && self.axs_cachedConfig && self.axs_configCachedAt &&
+        [[NSDate date] timeIntervalSinceDate:self.axs_configCachedAt] < 1.0) {
+        return self.axs_cachedConfig;
+    }
+
+    NSString *home = NSHomeDirectory() ?: @"";
+    NSArray<NSString *> *paths = @[
+        @"/var/mobile/Library/Preferences/com.axs.btcallspeaker.plist",
+        @"/tmp/BtCallSpeaker.config.plist",
+        [home stringByAppendingPathComponent:@"Documents/BtCallSpeaker.config.plist"],
+        [home stringByAppendingPathComponent:@"Library/Preferences/com.axs.btcallspeaker.plist"],
+    ];
+
+    NSMutableArray<NSString *> *detail = [NSMutableArray array];
+    NSDictionary *chosen = nil;
+    NSString *chosenSource = nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    for (NSString *p in paths) {
+        if (p.length == 0) continue;
+        @try {
+            BOOL exists = [fm fileExistsAtPath:p];
+            unsigned long long size = 0;
+            if (exists) {
+                NSDictionary *attr = [fm attributesOfItemAtPath:p error:nil];
+                size = [attr fileSize];
+            }
+            NSDictionary *d = exists ? [NSDictionary dictionaryWithContentsOfFile:p] : nil;
+            if ([d isKindOfClass:[NSDictionary class]] && d.count > 0) {
+                chosen = d;
+                chosenSource = p;
+                [detail addObject:[NSString stringWithFormat:@"✓%@(%lluB,%lu键)",
+                                   p, size, (unsigned long)d.count]];
+                break;
+            } else {
+                [detail addObject:[NSString stringWithFormat:@"✗%@(exists=%d,size=%llu,%@)",
+                                   p, exists, size,
+                                   (!exists ? @"不存在" : (d ? @"空字典" : @"读取失败"))]];
+            }
+        } @catch (NSException *e) {
+            [detail addObject:[NSString stringWithFormat:@"!%@(%@)", p, e.name]];
+        }
+    }
+
+    // 最后兜底：NSUserDefaults 跨域 suite（cfprefsd）。
+    if (!chosen) {
+        @try {
+            NSUserDefaults *ud = [[NSUserDefaults alloc] initWithSuiteName:@"com.axs.btcallspeaker"];
+            [ud synchronize];
+            NSDictionary *pd = [ud persistentDomainForName:@"com.axs.btcallspeaker"];
+            if ([pd isKindOfClass:[NSDictionary class]] && pd.count > 0) {
+                chosen = pd;
+                chosenSource = @"NSUserDefaults-suite";
+                [detail addObject:[NSString stringWithFormat:@"✓NSUserDefaults(%lu键)", (unsigned long)pd.count]];
+            } else {
+                [detail addObject:@"✗NSUserDefaults-suite(空)"];
+            }
+        } @catch (NSException *e) {
+            [detail addObject:[NSString stringWithFormat:@"!NSUserDefaults(%@)", e.name]];
+        }
+    }
+
+    self.axs_cachedConfig = chosen ?: @{};
+    self.axs_configCachedAt = [NSDate date];
+    self.axs_configSource = chosenSource ?: @"<全部通道均失败，使用空配置>";
+    self.axs_configSourceDetail = [detail componentsJoinedByString:@"  "];
+    return self.axs_cachedConfig;
+}
+
+- (NSDictionary *)axs_readConfig {
+    return [self axs_readConfigForce:NO];
+}
+
+/// 微信读不到配置时，发 Darwin 通知请常驻的 SpringBoard 主 dylib 立即把全局配置镜像到 /tmp 与微信沙盒，
+/// 然后延迟 1.2s 强制重读一次。覆盖“装完未注销 / /tmp 被清空 / 面板未重新写入”等情况。
+- (void)axs_requestConfigMirrorFromSpringBoard {
+    @try {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+            (__bridge CFStringRef)@"com.axs.btcallspeaker.request-config-mirror",
+            NULL, NULL, YES);
+        [self axs_log:@"[配置] 已请求 SpringBoard 重新镜像配置，1.2s 后重读"];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            NSDictionary *p = [weakSelf axs_readConfigForce:YES];
+            NSUInteger n = [p[@"devicePolicies"] isKindOfClass:[NSDictionary class]]
+                ? [(NSDictionary *)p[@"devicePolicies"] count] : 0;
+            [weakSelf axs_log:@"[配置] 镜像请求后重读：来源=%@，已设置设备 %lu 台",
+                              weakSelf.axs_configSource ?: @"?", (unsigned long)n];
+        });
+    } @catch (NSException *e) {
+        [self axs_log:@"[配置] 请求镜像异常: %@", e];
+    }
+}
+
 /// 读取布尔偏好（缺省默认值）。
 - (BOOL)axs_boolPref:(NSString *)key default:(BOOL)def {
     @try {
-        NSDictionary *p = axs_btcallspeaker_readPreferences();
+        NSDictionary *p = [self axs_readConfig];
         id v = p[key];
         if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v boolValue];
         if ([v isKindOfClass:[NSString class]]) return [(NSString *)v boolValue];
@@ -308,7 +423,7 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
 /// 匹配规则：当前蓝牙端口名 与 偏好 deviceNames 中任一显示名 规范化后相等或互相包含；
 /// 若只配置了一台设备，则降级为“任意蓝牙端口即命中”（覆盖端口名与面板名不一致）。
 - (NSString *)axs_matchConfiguredBluetoothDevice {
-    NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+    NSDictionary *prefs = [self axs_readConfig];
     NSDictionary *policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : nil;
     NSDictionary *names = [prefs[@"deviceNames"] isKindOfClass:[NSDictionary class]] ? prefs[@"deviceNames"] : nil;
     if (policies.count == 0) return nil;
@@ -495,7 +610,7 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
             // 证明微信 dylib 已注入并在守护（否则日志里完全看不到微信进程）。
             if (!self.noMatchLoggedThisCall) {
                 self.noMatchLoggedThisCall = YES;
-                NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+                NSDictionary *prefs = [self axs_readConfig];
                 NSDictionary *policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : @{};
                 NSArray<NSString *> *ports = [self axs_currentBluetoothPortNames];
                 [self axs_log:@"[未触发] 未命中已设置蓝牙（已设置 %lu 台，当前蓝牙端口 %lu 个）；"
@@ -1081,7 +1196,7 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
 /// 即使没命中也能看出是没连蓝牙、名字不匹配、还是偏好没读到。
 - (void)axs_logBluetoothMatchDiagnostic {
     @try {
-        NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+        NSDictionary *prefs = [self axs_readConfig];
         NSDictionary *policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : @{};
         NSDictionary *names = [prefs[@"deviceNames"] isKindOfClass:[NSDictionary class]] ? prefs[@"deviceNames"] : @{};
 
