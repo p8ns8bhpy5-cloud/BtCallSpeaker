@@ -9,7 +9,7 @@
 #import <sys/sysctl.h>
 
 // 微信版版本号（仅日志展示，不影响 control/CI 版本）。
-static NSString *const kAxsWXDiagVersion = @"1.7.0-34-wechat-speaker";
+static NSString *const kAxsWXDiagVersion = @"1.7.0-35-wechat-speaker";
 static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
 
 // 私有 MPAVRoutingController 枚举总开关。
@@ -42,6 +42,7 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
 @property (nonatomic, assign) NSInteger guardCorrections;  // 本轮通话已纠正次数
 @property (nonatomic, strong) NSDate *lastOverrideAt;     // 上次 override 时间
 @property (nonatomic, copy) NSString *lockedMatchedName;  // 本轮通话命中的已设置蓝牙设备名（粘性）
+@property (nonatomic, assign) BOOL noMatchLoggedThisCall; // 本轮通话是否已记录过“未命中蓝牙”原因
 @end
 
 @implementation AxsBtCallSpeakerWXDiagnostic
@@ -193,6 +194,7 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
         self.routingDumpLogged = NO;
         self.guardCorrections = 0;
         self.lockedMatchedName = nil;
+        self.noMatchLoggedThisCall = NO;
         self.speakerForced = NO;
         self.earpieceForced = NO;
         [self axs_dumpAudioSession:@"通话建立"];
@@ -464,6 +466,7 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
         self.earpieceForced = NO;
         self.guardCorrections = 0;
         self.lockedMatchedName = nil;
+        self.noMatchLoggedThisCall = NO;
         [self axs_log:@"[恢复] 通话结束，已恢复系统默认音频路由。"];
     } @catch (NSException *e) {
         [self axs_log:@"[恢复] 异常: %@", e];
@@ -487,7 +490,20 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
                 [self axs_log:@"[触发] 命中已设置蓝牙设备：%@ → 微信通话自动免提", matched];
             }
         }
-        if (matched.length == 0) return; // 未连接已设置蓝牙，不干预
+        if (matched.length == 0) {
+            // 未连接已设置蓝牙：不干预，但每通电话记录一次原因，
+            // 证明微信 dylib 已注入并在守护（否则日志里完全看不到微信进程）。
+            if (!self.noMatchLoggedThisCall) {
+                self.noMatchLoggedThisCall = YES;
+                NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+                NSDictionary *policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : @{};
+                NSArray<NSString *> *ports = [self axs_currentBluetoothPortNames];
+                [self axs_log:@"[未触发] 未命中已设置蓝牙（已设置 %lu 台，当前蓝牙端口 %lu 个）；"
+                              @"未连蓝牙属正常，连接已设置设备后才会免提。",
+                              (unsigned long)policies.count, (unsigned long)ports.count];
+            }
+            return;
+        }
 
         // 贴耳优先：贴耳时强制听筒；拿开时强制扬声器。
         BOOL wantEarpiece = (self.proximityMonitoring && self.proximityCovered);

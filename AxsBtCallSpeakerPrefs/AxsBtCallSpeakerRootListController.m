@@ -13,6 +13,23 @@ static NSString *const kAxsMacKey = @"axs_mac";
 static NSString *const kAxsNameKey = @"axs_name";
 static NSString *const kAxsStatusKey = @"axs_status";
 static NSString *const kAxsPolicySpeaker = @"speaker";
+static NSString *const kAxsMainLogRowID = @"axsMainLogRow";
+static NSString *const kAxsWXLogRowID = @"axsWXLogRow";
+
+// 插件主运行日志（SpringBoard/主 dylib 实际写入的第一候选，与 Sources/AxsBtCallSpeakerManager.m 对齐）。
+static NSString *const kAxsMainLogPrimaryPath = @"/var/mobile/Library/BtCallSpeaker.log";
+// 微信进程日志的固定全局候选（与 WXSources/AxsBtCallSpeakerWXDiagnostic.m 的 axs_logCandidates 对齐，顺序即优先级）。
+static NSArray<NSString *> *axs_wxLogFixedCandidates(void) {
+    return @[
+        @"/var/mobile/Documents/BtCallSpeakerWX.log",
+        @"/var/mobile/Library/Logs/BtCallSpeakerWX.log",
+        @"/var/jb/tmp/BtCallSpeakerWX.log",
+        @"/tmp/BtCallSpeakerWX.log",
+        @"/var/mobile/Library/BtCallSpeakerWX.log",
+        @"/var/mobile/Media/BtCallSpeakerWX.log",
+        @"/var/mobile/BtCallSpeakerWX.log",
+    ];
+}
 
 #pragma mark - 面板生命周期诊断日志（写 BtCallSpeaker.prefs.log，全程 @try，绝不影响 UI）
 
@@ -307,9 +324,19 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         [super tableView:tableView willDisplayCell:cell forRowAtIndexPath:indexPath];
     }
     @try {
+        PSSpecifier *spec = [self specifierAtIndexPath:indexPath];
+        NSString *rowID = [spec propertyForKey:PSIDKey];
+
+        // 日志直达行：系统 PSTitleValueCell，右侧显示“Filza”+ 箭头，明确可点。
+        if ([rowID isEqualToString:kAxsMainLogRowID] || [rowID isEqualToString:kAxsWXLogRowID]) {
+            cell.detailTextLabel.text = @"Filza";
+            cell.detailTextLabel.textColor = [AxsBtCallSpeakerUI axs_themeColor];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return;
+        }
+
         if ([cell isKindOfClass:[AxsBtCallSpeakerDeviceRowCell class]]) {
             AxsBtCallSpeakerDeviceRowCell *rowCell = (AxsBtCallSpeakerDeviceRowCell *)cell;
-            PSSpecifier *spec = [self specifierAtIndexPath:indexPath];
             NSString *mac = [spec propertyForKey:kAxsMacKey];
             NSString *name = [spec propertyForKey:kAxsNameKey];
             if (![mac isKindOfClass:[NSString class]]) mac = @"";
@@ -337,6 +364,20 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     @try {
         PSSpecifier *spec = [self specifierAtIndexPath:indexPath];
+        NSString *rowID = [spec propertyForKey:PSIDKey];
+
+        // 日志直达行：自己处理，不调 super（避免 PS 对无 action 行的默认分发）。
+        if ([rowID isEqualToString:kAxsMainLogRowID]) {
+            [tableView deselectRowAtIndexPath:indexPath animated:YES];
+            [self axs_openMainLogInFilza];
+            return;
+        }
+        if ([rowID isEqualToString:kAxsWXLogRowID]) {
+            [tableView deselectRowAtIndexPath:indexPath animated:YES];
+            [self axs_openWXLogInFilza];
+            return;
+        }
+
         NSString *mac = [spec propertyForKey:kAxsMacKey];
         if ([mac isKindOfClass:[NSString class]] && mac.length > 0) {
             [tableView deselectRowAtIndexPath:indexPath animated:YES];
@@ -488,7 +529,227 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [AxsBtCallSpeakerUI axs_hapticLight];
 }
 
-#pragma mark - 保存失败提示（日志/Filza 入口已按需求从设置页移除；后台仍静默写 BtCallSpeaker.prefs.log 供排查）
+#pragma mark - Filza 一键直达日志（插件主日志 + 微信通话日志）
+
+/// 确保文件存在：不存在则创建并写入一行占位说明，保证 Filza 一定能定位到具体文件。
+/// 同时把文件/目录权限放宽到 0666/0777，确保 SpringBoard、微信等不同进程都能追加写入。
+- (BOOL)axs_ensureFileAtPath:(NSString *)path {
+    if (path.length == 0) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    @try {
+        NSString *dir = [path stringByDeletingLastPathComponent];
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES
+                      attributes:@{NSFilePosixPermissions: @0777} error:nil];
+        [fm setAttributes:@{NSFilePosixPermissions: @0777} ofItemAtPath:dir error:nil];
+        if (![fm fileExistsAtPath:path]) {
+            NSString *note = [NSString stringWithFormat:
+                              @"[BtCallSpeaker] 该日志文件由设置页于 %@ 创建；插件运行后会在此追加日志。\n",
+                              [NSDate date]];
+            NSError *err = nil;
+            BOOL ok = [note writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err];
+            if (!ok) {
+                axs_rootLog([NSString stringWithFormat:@"创建日志文件失败 %@：%@", path, err.localizedDescription]);
+                return NO;
+            }
+        }
+        // 无论新建还是已存在，都尝试放宽为全局可读写（失败不影响打开）。
+        [fm setAttributes:@{NSFilePosixPermissions: @0666} ofItemAtPath:path error:nil];
+        return YES;
+    } @catch (NSException *e) {
+        axs_rootLog([NSString stringWithFormat:@"ensureFile 异常 %@：%@", path, e]);
+        return NO;
+    }
+}
+
+/// 用 Filza 打开并高亮指定文件（官方 scheme：filza://view/<不带前导斜杠的绝对路径>）。
+/// 不依赖 canOpenURL 白名单（PreferenceBundle 宿主是 Preferences，改不了其 Info.plist），
+/// 直接 openURL，completion 失败再弹兜底（复制路径 / 安装 Filza 提示）。
+- (void)axs_openFilzaAtPath:(NSString *)path {
+    if (path.length == 0) return;
+    [AxsBtCallSpeakerUI axs_hapticLight];
+
+    NSString *rel = [path hasPrefix:@"/"] ? [path substringFromIndex:1] : path;
+    NSString *encoded = [rel stringByAddingPercentEncodingWithAllowedCharacters:
+                         [NSCharacterSet URLPathAllowedCharacterSet]] ?: rel;
+    NSString *urlString = [NSString stringWithFormat:@"filza://view/%@", encoded];
+    NSURL *url = [NSURL URLWithString:urlString];
+
+    axs_rootLog([NSString stringWithFormat:@"Filza 跳转：%@", urlString]);
+    if (!url) {
+        [self axs_showFilzaUnavailableForPath:path];
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!success) {
+                // 官方简写 scheme 再兜底一次：filza://<绝对路径>
+                NSString *alt = [NSString stringWithFormat:@"filza://%@", encoded];
+                NSURL *altURL = [NSURL URLWithString:alt];
+                if (altURL) {
+                    [[UIApplication sharedApplication] openURL:altURL options:@{} completionHandler:^(BOOL altSuccess) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (!altSuccess) [weakSelf axs_showFilzaUnavailableForPath:path];
+                        });
+                    }];
+                } else {
+                    [weakSelf axs_showFilzaUnavailableForPath:path];
+                }
+            }
+        });
+    }];
+}
+
+/// Filza 未安装 / 跳转失败兜底：提示并提供复制路径。
+- (void)axs_showFilzaUnavailableForPath:(NSString *)path {
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"无法打开 Filza"
+                                            message:[NSString stringWithFormat:
+                                                     @"未检测到 Filza 或跳转被拦截。\n请确认已安装 Filza，或复制路径后在 Filza 中手动粘贴打开：\n%@", path]
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"复制路径"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *a) {
+        [UIPasteboard generalPasteboard].string = path;
+        [AxsBtCallSpeakerUI axs_showToast:@"路径已复制"];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+/// 插件主日志：优先打开“已存在且非空”的候选，否则确保首选文件存在后打开。
+- (void)axs_openMainLogInFilza {
+    NSArray<NSString *> *candidates = @[
+        kAxsMainLogPrimaryPath,
+        @"/var/mobile/Media/BtCallSpeaker.log",
+        @"/var/mobile/BtCallSpeaker.log",
+    ];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *target = nil;
+    for (NSString *p in candidates) {
+        @try {
+            if ([fm fileExistsAtPath:p]) {
+                NSDictionary *attr = [fm attributesOfItemAtPath:p error:nil];
+                if ([attr fileSize] > 0) { target = p; break; }
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    if (!target) {
+        target = kAxsMainLogPrimaryPath;
+        [self axs_ensureFileAtPath:target];
+    }
+    [self axs_openFilzaAtPath:target];
+}
+
+/// 扫描微信沙盒容器内的 BtCallSpeakerWX.log（通过容器元数据识别 com.tencent.xin）。
+- (NSArray<NSString *> *)axs_findWeChatSandboxLogs {
+    NSMutableArray<NSString *> *result = [NSMutableArray array];
+    NSString *root = @"/var/mobile/Containers/Data/Application";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    @try {
+        NSArray<NSString *> *dirs = [fm contentsOfDirectoryAtPath:root error:nil];
+        for (NSString *uuid in dirs) {
+            if (uuid.length != 36) continue; // 仅 UUID 形态目录
+            NSString *container = [root stringByAppendingPathComponent:uuid];
+            NSString *meta = [container stringByAppendingPathComponent:
+                              @".com.apple.mobile_container_manager_metadata.plist"];
+            NSDictionary *md = [NSDictionary dictionaryWithContentsOfFile:meta];
+            NSString *identifier = md[@"MCMMetadataIdentifier"];
+            if (![identifier isKindOfClass:[NSString class]] ||
+                ![identifier isEqualToString:@"com.tencent.xin"]) {
+                continue;
+            }
+            NSString *log = [container stringByAppendingPathComponent:@"Documents/BtCallSpeakerWX.log"];
+            if ([fm fileExistsAtPath:log]) [result addObject:log];
+        }
+    } @catch (NSException *e) {
+        axs_rootLog([NSString stringWithFormat:@"扫描微信沙盒异常：%@", e]);
+    }
+    return result;
+}
+
+/// 微信通话日志：汇总固定全局候选 + 微信沙盒候选，按“存在且非空”筛选。
+- (void)axs_openWXLogInFilza {
+    [AxsBtCallSpeakerUI axs_hapticLight];
+
+    NSMutableArray<NSString *> *all = [NSMutableArray array];
+    [all addObjectsFromArray:axs_wxLogFixedCandidates()];
+    [all addObjectsFromArray:[self axs_findWeChatSandboxLogs]];
+
+    // 去重（保持顺序）。
+    NSMutableArray<NSString *> *unique = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSString *p in all) {
+        if (p.length && ![seen containsObject:p]) {
+            [seen addObject:p];
+            [unique addObject:p];
+        }
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *existing = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSNumber *> *sizeMap = [NSMutableDictionary dictionary];
+    for (NSString *p in unique) {
+        @try {
+            if ([fm fileExistsAtPath:p]) {
+                NSDictionary *attr = [fm attributesOfItemAtPath:p error:nil];
+                unsigned long long size = [attr fileSize];
+                [existing addObject:p];
+                sizeMap[p] = @(size);
+            }
+        } @catch (__unused NSException *e) {}
+    }
+
+    if (existing.count == 1) {
+        [self axs_openFilzaAtPath:existing.firstObject];
+        return;
+    }
+
+    if (existing.count > 1) {
+        // 多个位置都有日志（常见于全局与沙盒同时存在）：让用户选最新/最大的一个。
+        NSMutableArray<NSString *> *sorted = [existing mutableCopy];
+        [sorted sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+            return [sizeMap[b] compare:sizeMap[a]]; // 大的在前
+        }];
+        UIAlertController *sheet =
+            [UIAlertController alertControllerWithTitle:@"选择微信日志位置"
+                                                message:@"检测到多个日志文件，建议选择最大（最新）的一个。"
+                                         preferredStyle:UIAlertControllerStyleActionSheet];
+        if (sheet.popoverPresentationController) {
+            sheet.popoverPresentationController.sourceView = self.view;
+            sheet.popoverPresentationController.sourceRect =
+                CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+            sheet.popoverPresentationController.permittedArrowDirections = 0;
+        }
+        __weak typeof(self) weakSelf = self;
+        for (NSString *p in sorted) {
+            NSString *title = [NSString stringWithFormat:@"%@（%llu B）", p, [sizeMap[p] unsignedLongLongValue]];
+            [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+                                                  handler:^(__unused UIAlertAction *a) {
+                [weakSelf axs_openFilzaAtPath:p];
+            }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:sheet animated:YES completion:nil];
+        return;
+    }
+
+    // 一个都不存在：创建首选全局路径并打开，同时提示先打开微信/打一通电话。
+    NSString *primary = axs_wxLogFixedCandidates().firstObject;
+    BOOL created = [self axs_ensureFileAtPath:primary];
+    if (created) {
+        [self axs_openFilzaAtPath:primary];
+        [AxsBtCallSpeakerUI axs_showToast:@"微信日志将在打开微信通话后写入"];
+    } else {
+        // 连创建都失败（权限）：退而打开 /var/mobile/Documents 目录。
+        NSString *dir = @"/var/mobile/Documents";
+        [self axs_openFilzaAtPath:dir];
+        [self axs_showFilzaUnavailableForPath:primary];
+    }
+}
+
+#pragma mark - 保存失败提示（后台仍静默写 BtCallSpeaker.prefs.log 供排查）
 
 - (void)axs_showSaveError:(NSError *)error {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"设置未保存"

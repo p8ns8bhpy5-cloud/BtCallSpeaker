@@ -37,7 +37,34 @@
 			<string>我的设备</string>
 		</dict>
 
-		<!-- 第三组：版本号（独立分组、无标题，仅用于确认安装版本）。 -->
+		<!-- 第三组：日志直达。点击由 RootListController 的 didSelect 接管，用 Filza 定位到具体日志文件；
+		     不绑定偏好 key（纯动作行），右侧“Filza”由 willDisplayCell 注入。 -->
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>日志</string>
+			<key>footerText</key>
+			<string>点击后用 Filza 直接定位日志文件；微信日志需先打开微信或打一通微信电话才会生成。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>id</key>
+			<string>axsMainLogRow</string>
+			<key>label</key>
+			<string>插件运行日志</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>id</key>
+			<string>axsWXLogRow</string>
+			<key>label</key>
+			<string>微信通话日志</string>
+		</dict>
+
+		<!-- 第四组：版本号（独立分组、无标题，仅用于确认安装版本）。 -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
