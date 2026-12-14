@@ -9,7 +9,7 @@
 #import <sys/sysctl.h>
 
 // 微信版版本号（仅日志展示，不影响 control/CI 版本）。
-static NSString *const kAxsWXDiagVersion = @"1.7.0-36-wechat-speaker";
+static NSString *const kAxsWXDiagVersion = @"1.7.0-37-wechat-speaker";
 static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
 
 // 私有 MPAVRoutingController 枚举总开关。
@@ -20,6 +20,13 @@ static const BOOL kAxsWXEnableRoutingControllerDump = YES;
 static const NSTimeInterval kAxsWXGuardInterval = 0.8;   // 守护轮询间隔
 static const NSTimeInterval kAxsWXMinOverrideGap = 0.4;  // 两次 override 最小间隔，避免抖动
 static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠正次数（约 128s），防止死循环
+
+// 省电：轮询间隔按“是否通话 / 前后台”自适应。
+// 通话中保持 1s 高频守护（功能不降级）；前台空闲降到 3s；后台空闲降到 10s（微信无通话时基本被系统挂起）。
+// 通话建立瞬间由 AVAudioSessionRouteChange 通知即时唤醒检测，不依赖空闲轮询间隔，故降频不影响接通响应。
+static const NSTimeInterval kAxsWXActivePollInterval = 1.0;
+static const NSTimeInterval kAxsWXIdlePollInterval = 3.0;
+static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
 
 @interface AxsBtCallSpeakerWXDiagnostic ()
 @property (nonatomic, strong) NSLock *logLock;
@@ -47,6 +54,7 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
 @property (nonatomic, strong) NSDate *axs_configCachedAt;        // 缓存时间（1s 内复用，避免高频文件 IO）
 @property (nonatomic, copy) NSString *axs_configSource;          // 最终命中的配置来源（日志用）
 @property (nonatomic, copy) NSString *axs_configSourceDetail;    // 各候选路径命中/失败明细（日志用）
+@property (nonatomic, assign) BOOL voipClassesProbed;            // 微信 VoIP 私有类/方法探测每进程只做一次
 @end
 
 @implementation AxsBtCallSpeakerWXDiagnostic
@@ -127,16 +135,23 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
                name:AVAudioSessionMediaServicesWereResetNotification
              object:nil];
 
-    // 1.5) 贴耳接近传感器（仅在偏好开启时；微信进程内可收到 UIDevice 通知）。
-    [self axs_startProximityMonitoring];
+    // 前后台切换：回前台立即提前唤醒一次轮询，保证通话建立/路由状态被快速感知（省电降频的补偿）。
+    [nc addObserver:self
+           selector:@selector(axs_onAppDidBecomeActive:)
+               name:UIApplicationDidBecomeActiveNotification
+             object:nil];
+
+    // 1.5) 贴耳接近传感器改为“仅通话中按需开启”（见 axs_pollTick 通话建立/结束），
+    //      微信空闲时不启用硬件传感器，避免常驻耗电。
 
     // 2) 启动基线只做公开 API 的 AVAudioSession 快照（微信自身也在用，安全）。
     //    私有 MPAVRoutingController 枚举与微信私有类方法枚举延后到“通话建立后”，
     //    避免在微信启动早期、音频子系统未就绪时触碰私有类导致闪退。
     [self axs_dumpAudioSession:@"启动基线"];
 
-    // 3) 1.0s 轮询：检测通话建立/结束、路由签名变化，通话期间持续记录。
-    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+    // 3) 自适应轮询：初始按“前台空闲 3s”，每次 tick 末尾按通话/前后台动态 setFireDate 调整。
+    //    通话中 1s 守护；后台空闲 10s；通话建立瞬间另有路由通知即时唤醒，不依赖轮询间隔。
+    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:kAxsWXIdlePollInterval
                                                      repeats:YES
                                                        block:^(NSTimer *t) {
         @try {
@@ -146,6 +161,8 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
         }
     }];
     [[NSRunLoop mainRunLoop] addTimer:self.pollTimer forMode:NSRunLoopCommonModes];
+    [self axs_log:@"省电轮询已启用：前台空闲 %.0fs / 后台空闲 %.0fs / 通话中 %.0fs（路由通知即时唤醒）。",
+                  kAxsWXIdlePollInterval, kAxsWXBackgroundIdlePollInterval, kAxsWXActivePollInterval];
 
     [self axs_log:@"诊断监听已安装：AVAudioSession 路由通知 + 1s 轮询（只读，不切换路由）。"];
 }
@@ -213,7 +230,13 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
                                       ? [(NSDictionary *)callPrefs[@"devicePolicies"] count] : 0)];
         [self axs_dumpAudioSession:@"通话建立"];
         [self axs_logBluetoothMatchDiagnostic];
-        [self axs_probeWeChatVoIPClasses];
+        // 接近传感器仅在通话中开启（空闲关闭，省电）；内部按 proximityToEarpiece 开关决定是否真正启用。
+        [self axs_startProximityMonitoring];
+        // 微信 VoIP 私有类/方法在同一版本内不变，整个进程只探测一次，避免每通电话重复遍历。
+        if (!self.voipClassesProbed) {
+            self.voipClassesProbed = YES;
+            [self axs_probeWeChatVoIPClasses];
+        }
         // 私有路由控制器枚举延迟 0.6s，等通话音频链路稳定后再做，避免在通话建立瞬间触碰私有类。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
@@ -234,10 +257,14 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
         [self axs_log:@"★★★ 微信通话/视频结束 ★★★"];
         [self axs_dumpAudioSession:@"通话结束"];
         self.lastRouteSignature = nil;
-        // 通话结束：恢复系统默认路由，复位守护状态。
+        // 通话结束：恢复系统默认路由，复位守护状态，并关闭接近传感器省电。
         [self axs_restoreRouteAfterCallEnd];
+        [self axs_stopProximityMonitoring];
     }
     self.lastCallActive = callActive;
+
+    // 按当前通话/前后台状态动态调整下一次轮询间隔（省电核心）。
+    [self axs_reschedulePoll];
 
     // 通话期间：路由签名变化时记录（用户手动切蓝牙/扬声器、系统自动切换都会触发）。
     if (callActive) {
@@ -254,6 +281,29 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
         // 持续守护：对抗微信/系统在 HFP 协商窗口把路由拉回蓝牙。
         [self axs_routeGuardTick];
     }
+}
+
+#pragma mark - 自适应轮询节奏（省电）
+
+- (NSTimeInterval)axs_desiredPollInterval {
+    if (self.lastCallActive) return kAxsWXActivePollInterval;       // 通话中：1s 高频守护
+    UIApplicationState state = [UIApplication sharedApplication].applicationState;
+    if (state == UIApplicationStateBackground) return kAxsWXBackgroundIdlePollInterval; // 后台空闲：10s
+    return kAxsWXIdlePollInterval;                                  // 前台空闲：3s
+}
+
+- (void)axs_reschedulePoll {
+    @try {
+        NSTimeInterval interval = [self axs_desiredPollInterval];
+        [self.pollTimer setFireDate:[NSDate dateWithTimeIntervalSinceNow:interval]];
+    } @catch (__unused NSException *e) {}
+}
+
+- (void)axs_onAppDidBecomeActive:(NSNotification *)note {
+    @try {
+        // 回前台立即提前唤醒一次：若通话刚建立/路由刚变化，尽快进入高频守护。
+        [self.pollTimer setFireDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+    } @catch (__unused NSException *e) {}
 }
 
 #pragma mark - 微信通话免提控制（蓝牙为触发，强制手机扬声器；贴耳回听筒）
@@ -669,10 +719,29 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
                                                        object:nil];
             self.proximityObserverInstalled = YES;
         }
-        [self axs_log:@"贴耳监控已启动，当前 proximityState=%d", dev.proximityState];
+        // 接通瞬间若已贴耳，立即同步状态（不必等下一次状态变化通知）。
+        self.proximityCovered = dev.proximityState;
+        [self axs_log:@"贴耳监控已启动（通话中按需开启），当前 proximityState=%d", dev.proximityState];
     } @catch (NSException *e) {
         [self axs_log:@"贴耳监控启动异常: %@", e];
     }
+}
+
+/// 通话结束时关闭接近传感器并移除通知，避免微信空闲时硬件传感器常驻耗电。
+- (void)axs_stopProximityMonitoring {
+    if (!self.proximityMonitoring && !self.proximityObserverInstalled) return;
+    self.proximityMonitoring = NO;
+    self.proximityCovered = NO;
+    if (self.proximityObserverInstalled) {
+        [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                        name:UIDeviceProximityStateDidChangeNotification
+                                                      object:nil];
+        self.proximityObserverInstalled = NO;
+    }
+    @try {
+        [UIDevice currentDevice].proximityMonitoringEnabled = NO;
+    } @catch (__unused NSException *e) {}
+    [self axs_log:@"贴耳监控已停止（通话结束，关闭传感器省电）。"];
 }
 
 - (void)axs_onProximityStateChanged:(NSNotification *)note {
@@ -722,10 +791,16 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
         [self axs_log:@"[系统通知] AVAudioSessionRouteChange reason=%lu(%@) previousRoute=%@",
                       (unsigned long)reason, reasonText,
                       [self axs_routeDescriptionFromRoute:note.userInfo[AVAudioSessionRouteChangePreviousRouteKey]]];
-        // 通知到达时延迟一点点，等系统路由稳定后再快照 + 触发守护（对抗微信/系统回拉）。
+        // 省电 + 防重复：通知只做一行摘要，不再每次都 dump 十几行完整快照（一次通话建立会来 4~6 次
+        // reason=3/4/8，重复快照是主要 IO/CPU 开销）。完整快照由 pollTick 的“通话建立/结束/路由签名变化”
+        // 去重分支统一输出。
+        // 1) 立即在主队列跑一次轮询：通话建立瞬间靠系统事件唤醒，不依赖空闲降频后的 3s/10s 间隔。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self axs_pollTick];
+        });
+        // 2) 延迟 0.3s 等系统路由稳定后再守护一次，对抗微信/系统在 HFP 协商窗口把路由拉回蓝牙。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            [self axs_dumpAudioSession:[NSString stringWithFormat:@"通知后 reason=%@", reasonText]];
             [self axs_routeGuardTick];
         });
     } @catch (NSException *e) {
