@@ -9,7 +9,7 @@
 #import <sys/sysctl.h>
 
 // 微信版版本号（仅日志展示，不影响 control/CI 版本）。
-static NSString *const kAxsWXDiagVersion = @"1.7.0-40-lockvideo-probe";
+static NSString *const kAxsWXDiagVersion = @"1.7.0-41-lockvideo-card";
 static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
 
 // 私有 MPAVRoutingController 枚举总开关。
@@ -59,6 +59,8 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
 @property (nonatomic, assign) BOOL lockVideoHookInstalled;     // 锁屏视频来电/接听观察 hook 只装一次
 @property (nonatomic, assign) NSUInteger lockVideoHookCount;   // 实际安装的观察 hook 数量（bootstrap 后落盘）
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *lockVideoDedup; // 来电/接听 Darwin 去重
+@property (nonatomic, assign) BOOL axs_autoAnswering;          // 自动接听流程中：抑制观察 hook 回环 post
+@property (nonatomic, assign) NSInteger axs_answerToken;       // 自动接听代际：新指令使旧轮询失效
 @end
 
 @implementation AxsBtCallSpeakerWXDiagnostic
@@ -193,6 +195,9 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
     [self axs_installLockVideoObserver];
     [self axs_logLockVideoHookSummary];
     [self axs_enumerateVoipClassesForLockVideo];
+
+    // 5) 监听 SpringBoard 解锁成功后发来的“接听”指令（跨进程 Darwin），在微信进程内模拟点击接听按钮。
+    [self axs_installLockVideoAcceptObserver];
 
     [self axs_log:@"诊断监听已安装：AVAudioSession 路由通知 + 1s 轮询（只读，不切换路由）。"];
 }
@@ -404,6 +409,13 @@ static void axs_lockVideoObservationIMP(id self, SEL _cmd, id arg) {
     [self axs_log:@"[锁屏视频] ★观测到 %@ %@%@（判定：%@）",
                   clsName, selName, argDesc, kind];
 
+    // 自动接听流程中，模拟点击会触发微信自身的 accept 方法；此时只记录，不再回 post accept，
+    // 避免“SB 发 accept → WX 点击 → 观测到 accept → 又发 accept”的循环。
+    if (isAccept && self.axs_autoAnswering) {
+        [self axs_log:@"[锁屏视频] 自动接听流程中观测到接听方法，抑制回环 Darwin。"];
+        return;
+    }
+
     // 发 Darwin 给 SpringBoard（SB 侧决定是否解锁）。
     NSString *note = isAccept ? kAxsWXLockVideoAccept : kAxsWXLockVideoIncoming;
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
@@ -450,6 +462,257 @@ static void axs_lockVideoObservationIMP(id self, SEL _cmd, id arg) {
         [self axs_log:@"%@", report];
     } @catch (NSException *e) {
         [self axs_log:@"[锁屏视频] 枚举异常：%@", e.reason];
+    }
+}
+
+#pragma mark - 锁屏视频：接收 SB 解锁后的“接听”指令并模拟点击接听按钮（1.7.0-41）
+
+- (void)axs_installLockVideoAcceptObserver {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+            (__bridge const void *)self, axs_lockVideoAcceptDarwinCallback,
+            (__bridge CFStringRef)kAxsWXLockVideoAccept, NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately);
+        [self axs_log:@"[锁屏视频] 已注册接听指令 Darwin 监听（lock-video-accept）。"];
+    });
+}
+
+static void axs_lockVideoAcceptDarwinCallback(CFNotificationCenterRef center, void *observer,
+                                              CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    AxsBtCallSpeakerWXDiagnostic *mgr = (__bridge AxsBtCallSpeakerWXDiagnostic *)observer;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            @try {
+                [mgr axs_handleLockVideoAcceptCommand];
+            } @catch (NSException *e) {
+                [mgr axs_log:@"[锁屏视频] 接听指令处理异常：%@", e.reason];
+            }
+        }
+    });
+}
+
+- (void)axs_handleLockVideoAcceptCommand {
+    // 代际 token：新指令使上一轮轮询失效，避免多轮叠加。
+    self.axs_answerToken += 1;
+    NSInteger token = self.axs_answerToken;
+    self.axs_autoAnswering = YES;
+    [self axs_log:@"[锁屏视频] ★收到 SB 解锁后的接听指令，开始在微信界面查找并点击“接听”按钮（token=%ld）。", (long)token];
+
+    // 先 dump 一次当前 VoIP 相关 VC 实例，帮助定位真实接听界面。
+    [self axs_dumpVoipViewControllersForAnswer];
+
+    // 轮询：每 0.3s 找一次接听按钮，持续约 12s（等待微信被拉起、来电界面加载）。
+    __block NSInteger ticks = 0;
+    const NSInteger maxTicks = 40; // 40 * 0.3 = 12s
+    __weak typeof(self) weakSelf = self;
+    __block void (^tick)(void) = nil;
+    void (^tickInner)(void) = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.axs_answerToken != token) return; // 已被新指令取代
+        ticks++;
+
+        // 微信尚未前台时只等待（SB 解锁后会拉起微信）。
+        UIApplicationState state = [UIApplication sharedApplication].applicationState;
+        if (state != UIApplicationStateActive) {
+            if (ticks % 5 == 0) {
+                [strongSelf axs_log:@"[锁屏视频] 等待微信进入前台（state=%ld），继续查找接听按钮…", (long)state];
+            }
+        } else {
+            BOOL tapped = [strongSelf axs_tryTapAnswerButton];
+            if (tapped) {
+                [strongSelf axs_log:@"[锁屏视频] ✅ 已模拟点击接听按钮，结束轮询（第 %ld 次）。", (long)ticks];
+                strongSelf.axs_autoAnswering = NO;
+                return;
+            }
+        }
+
+        if (ticks >= maxTicks) {
+            [strongSelf axs_log:@"[锁屏视频] ⚠️ 12s 内未找到可点击的接听按钮，需手动接听；dump 一次界面层级。"];
+            [strongSelf axs_dumpWeChatKeyWindowHierarchyForAnswer];
+            strongSelf.axs_autoAnswering = NO;
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), tick);
+    };
+    tick = tickInner;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), tick);
+}
+
+/// 遍历所有 window 找“接听”按钮并模拟点击；找到并点击返回 YES。
+- (BOOL)axs_tryTapAnswerButton {
+    @try {
+        NSMutableArray<UIButton *> *candidates = [NSMutableArray array];
+        NSMutableArray<NSString *> *allButtons = [NSMutableArray array];
+
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                if (window.hidden || window.alpha < 0.05) continue;
+                [self axs_collectButtonsInView:window candidates:candidates allButtons:allButtons depth:0];
+            }
+        }
+
+        // 记录所有可见按钮（前 30 个），便于真机日志确认微信界面结构。
+        if (allButtons.count > 0) {
+            NSUInteger show = MIN(allButtons.count, 30);
+            [self axs_log:@"[锁屏视频] 当前可见按钮 %lu 个，前 %lu 个：%@",
+                          (unsigned long)allButtons.count, (unsigned long)show,
+                          [allButtons subarrayWithRange:NSMakeRange(0, show)]];
+        }
+
+        // 严格筛选“接听”按钮：文本命中接听/接受，且不含拒绝/挂断/取消。
+        UIButton *best = nil;
+        for (UIButton *btn in candidates) {
+            NSString *text = [self axs_buttonText:btn];
+            if (text.length == 0) continue;
+            NSString *lower = text.lowercaseString;
+            BOOL isReject = [lower containsString:@"拒绝"] || [lower containsString:@"挂断"] ||
+                            [lower containsString:@"取消"] || [lower containsString:@"关闭"] ||
+                            [lower containsString:@"reject"] || [lower containsString:@"decline"] ||
+                            [lower containsString:@"hangup"] || [lower containsString:@"hang up"];
+            if (isReject) continue;
+            BOOL isAnswer = [lower containsString:@"接听"] || [lower containsString:@"接受"] ||
+                             [lower containsString:@"answer"] || [lower containsString:@"accept"];
+            if (!isAnswer) continue;
+            // 优先精确匹配“接听/接受/Answer/Accept”，其次包含匹配。
+            if ([lower isEqualToString:@"接听"] || [lower isEqualToString:@"接受"] ||
+                [lower isEqualToString:@"answer"] || [lower isEqualToString:@"accept"] ||
+                [lower isEqualToString:@"接听视频"] || [lower isEqualToString:@"视频接听"]) {
+                best = btn;
+                break;
+            }
+            if (!best) best = btn;
+        }
+
+        if (best) {
+            NSString *text = [self axs_buttonText:best];
+            CGRect frame = [best convertRect:best.bounds toView:nil];
+            [self axs_log:@"[锁屏视频] 找到接听按钮：class=%@ text=%@ frame=%@ enabled=%d，执行 TouchUpInside。",
+                          NSStringFromClass([best class]), text, NSStringFromCGRect(frame), best.enabled];
+            // 标准 UIControl 事件，等价于用户点击，会触发微信按钮绑定的全部 target-action。
+            [best sendActionsForControlEvents:UIControlEventTouchUpInside];
+            return YES;
+        }
+        return NO;
+    } @catch (NSException *e) {
+        [self axs_log:@"[锁屏视频] 查找接听按钮异常：%@", e.reason];
+        return NO;
+    }
+}
+
+- (void)axs_collectButtonsInView:(UIView *)view
+                      candidates:(NSMutableArray<UIButton *> *)candidates
+                      allButtons:(NSMutableArray<NSString *> *)allButtons
+                           depth:(NSUInteger)depth {
+    if (!view || depth > 12) return;
+    if ([view isKindOfClass:[UIButton class]]) {
+        UIButton *btn = (UIButton *)view;
+        if (btn.enabled && !btn.hidden && btn.alpha > 0.05) {
+            [candidates addObject:btn];
+            NSString *text = [self axs_buttonText:btn];
+            if (text.length) [allButtons addObject:[NSString stringWithFormat:@"%@[%@]", NSStringFromClass([btn class]), text]];
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        [self axs_collectButtonsInView:sub candidates:candidates allButtons:allButtons depth:depth + 1];
+    }
+}
+
+- (NSString *)axs_buttonText:(UIButton *)btn {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    @try {
+        NSString *t = btn.titleLabel.text;
+        if (t.length) [parts addObject:t];
+    } @catch (__unused NSException *e) {}
+    @try {
+        NSString *a = btn.accessibilityLabel;
+        if (a.length) [parts addObject:a];
+    } @catch (__unused NSException *e) {}
+    @try {
+        NSString *h = btn.accessibilityHint;
+        if (h.length) [parts addObject:h];
+    } @catch (__unused NSException *e) {}
+    return [parts componentsJoinedByString:@" "];
+}
+
+/// dump 当前所有 VoIP 相关视图控制器实例（帮助 42 精准调用私有接听方法）。
+- (void)axs_dumpVoipViewControllersForAnswer {
+    @try {
+        NSMutableArray<NSString *> *found = [NSMutableArray array];
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                UIViewController *vc = window.rootViewController;
+                [self axs_collectVCs:vc into:found depth:0];
+            }
+        }
+        if (found.count) {
+            [self axs_log:@"[锁屏视频] 当前 VoIP 相关 VC：\n%@", [found componentsJoinedByString:@"\n"]];
+        } else {
+            [self axs_log:@"[锁屏视频] 当前未发现 VoIP 相关 VC（来电界面可能尚未加载）。"];
+        }
+    } @catch (NSException *e) {
+        [self axs_log:@"[锁屏视频] dump VC 异常：%@", e.reason];
+    }
+}
+
+- (void)axs_collectVCs:(UIViewController *)vc into:(NSMutableArray<NSString *> *)found depth:(NSUInteger)depth {
+    if (!vc || depth > 8) return;
+    NSString *cls = NSStringFromClass([vc class]);
+    if ([cls.lowercaseString containsString:@"voip"] ||
+        [cls.lowercaseString containsString:@"multitalk"] ||
+        [cls.lowercaseString containsString:@"voicetalk"] ||
+        [cls.lowercaseString containsString:@"video"]) {
+        [found addObject:[NSString stringWithFormat:@"  - %@ view=%@", cls, NSStringFromCGRect(vc.view.frame)]];
+    }
+    for (UIViewController *child in vc.childViewControllers) {
+        [self axs_collectVCs:child into:found depth:depth + 1];
+    }
+    if (vc.presentedViewController) {
+        [self axs_collectVCs:vc.presentedViewController into:found depth:depth + 1];
+    }
+}
+
+/// 找不到按钮时 dump 微信 keyWindow 层级（限深 8 层），供 42 定位真实接听控件。
+- (void)axs_dumpWeChatKeyWindowHierarchyForAnswer {
+    @try {
+        UIWindow *keyWindow = nil;
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.isKeyWindow) { keyWindow = w; break; }
+            }
+            if (keyWindow) break;
+        }
+        if (!keyWindow) return;
+        NSMutableString *out = [NSMutableString stringWithFormat:@"\n===== 微信接听失败 dump keyWindow=%@ =====\n",
+                                NSStringFromClass([keyWindow class])];
+        [self axs_appendViewForAnswer:keyWindow depth:0 maxDepth:8 into:out];
+        [self axs_log:@"%@", out];
+    } @catch (NSException *e) {
+        [self axs_log:@"[锁屏视频] dump 微信层级异常：%@", e.reason];
+    }
+}
+
+- (void)axs_appendViewForAnswer:(UIView *)view depth:(NSUInteger)depth maxDepth:(NSUInteger)maxDepth into:(NSMutableString *)out {
+    if (!view || depth > maxDepth) return;
+    NSString *indent = [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0];
+    NSString *extra = @"";
+    @try {
+        if ([view isKindOfClass:[UIButton class]]) {
+            extra = [NSString stringWithFormat:@" btn=%@", [self axs_buttonText:(UIButton *)view]];
+        } else if ([view isKindOfClass:[UILabel class]]) {
+            NSString *t = ((UILabel *)view).text;
+            if (t.length) extra = [NSString stringWithFormat:@" text=%@", t];
+        }
+    } @catch (__unused NSException *e) {}
+    [out appendFormat:@"%@%@ frame=%@%@\n", indent, NSStringFromClass([view class]),
+        NSStringFromCGRect(view.frame), extra];
+    for (UIView *sub in view.subviews) {
+        [self axs_appendViewForAnswer:sub depth:depth + 1 maxDepth:maxDepth into:out];
     }
 }
 

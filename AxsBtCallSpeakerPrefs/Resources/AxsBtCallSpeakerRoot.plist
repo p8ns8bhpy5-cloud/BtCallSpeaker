@@ -37,7 +37,8 @@
 			<string>我的设备</string>
 		</dict>
 
-		<!-- 第三组：锁屏微信视频自动接听（探针版 1.7.0-40）。开关 + 锁屏密码安全输入框。
+		<!-- 第三组：锁屏微信视频自动接听（1.7.0-41）。开关 + 密码弹窗输入（PS 文本框在 iOS17
+		     安全输入框上会被 reloadSpecifiers 打断，故改为点行弹系统安全输入框，最稳）。
 		     密码经 AES 加密后存 lockPasscodeEnc，面板不回显明文；解锁在 SpringBoard 侧完成。 -->
 		<dict>
 			<key>cell</key>
@@ -45,7 +46,7 @@
 			<key>label</key>
 			<string>锁屏视频自动接听</string>
 			<key>footerText</key>
-			<string>锁屏收到微信视频来电时，点一下接听，插件用绑定的锁屏密码自动解锁并接听。密码仅加密保存在本机，不会写入日志。当前为诊断版，需配合一次锁屏来电测试。</string>
+			<string>锁屏收到微信视频来电时弹出卡片，点“接听”后插件用绑定的锁屏密码自动解锁并接听。密码仅加密保存在本机，不会写入日志。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -61,21 +62,11 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSTextFieldSpecifier</string>
+			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>锁屏密码</string>
-			<key>key</key>
-			<string>lockPasscodeInput</string>
-			<key>defaults</key>
-			<string>com.axs.btcallspeaker</string>
-			<key>isSecure</key>
-			<true/>
-			<key>autocapitalizationType</key>
-			<string>None</string>
-			<key>autocorrectionType</key>
-			<string>No</string>
-			<key>placeholder</key>
-			<string>输入手机锁屏密码</string>
+			<string>设置锁屏密码</string>
+			<key>id</key>
+			<string>axsPasscodeRow</string>
 		</dict>
 		<dict>
 			<key>cell</key>

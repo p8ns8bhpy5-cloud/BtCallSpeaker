@@ -16,10 +16,8 @@ static NSString *const kAxsStatusKey = @"axs_status";
 static NSString *const kAxsPolicySpeaker = @"speaker";
 static NSString *const kAxsMainLogRowID = @"axsMainLogRow";
 static NSString *const kAxsWXLogRowID = @"axsWXLogRow";
+static NSString *const kAxsPasscodeRowID = @"axsPasscodeRow";
 static NSString *const kAxsClearPasscodeRowID = @"axsClearPasscodeRow";
-// 面板密码输入框的 specifier key（不落明文，写入时加密为 lockPasscodeEnc）。
-static NSString *const kAxsPasscodeInputKey = @"lockPasscodeInput";
-static NSString *const kAxsPasscodeCipherKey = @"lockPasscodeEnc";
 
 // 插件主运行日志（SpringBoard/主 dylib 实际写入的第一候选，与 Sources/AxsBtCallSpeakerManager.m 对齐）。
 static NSString *const kAxsMainLogPrimaryPath = @"/var/mobile/Library/BtCallSpeaker.log";
@@ -120,6 +118,7 @@ static void axs_rootLog(NSString *message) {
     axs_rootLog(@"viewWillAppear 开始");
     // 此时 tableView 已完成首次加载，动态增删设备行安全（与 YinCamera 真机验证的时机一致）。
     [self axs_ensureBuiltinSwitches];
+    [self axs_refreshPasscodeRowLabel];
     [self axs_reloadDeviceData];
     [self axs_rebuildDeviceSection];
     axs_rootLog([NSString stringWithFormat:@"viewWillAppear 完成：设备 %lu 台，设备行 %lu 个",
@@ -383,6 +382,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             return;
         }
 
+        // 设置/修改锁屏密码：弹系统安全输入框（绕开 PSTextFieldSpecifier 在 iOS17 上的输入打断问题）。
+        if ([rowID isEqualToString:kAxsPasscodeRowID]) {
+            [tableView deselectRowAtIndexPath:indexPath animated:YES];
+            [self axs_presentPasscodeInputAlert];
+            return;
+        }
+
         // 清除已保存的锁屏密码（二次确认，避免误触）。
         if ([rowID isEqualToString:kAxsClearPasscodeRowID]) {
             [tableView deselectRowAtIndexPath:indexPath animated:YES];
@@ -521,12 +527,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     NSString *key = [specifier propertyForKey:PSKeyNameKey];
     if (key.length == 0) return nil;
 
-    // 密码输入框永不回显明文：已设置时返回占位提示（用空格占位，避免 PS 认为空而显示 placeholder），
-    // 实际密文存于 lockPasscodeEnc。用户重新输入即覆盖；清空输入并保存则删除。
-    if ([key isEqualToString:kAxsPasscodeInputKey]) {
-        return [AxsBtCallSpeakerPasscodeCrypto axs_hasPasscode] ? @"　　　　　　　　" : @"";
-    }
-
     id value = axs_btcallspeaker_readPreferences()[key] ?: [specifier propertyForKey:PSDefaultValueKey];
     return value;
 }
@@ -534,34 +534,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
     NSString *key = [specifier propertyForKey:PSKeyNameKey];
     if (key.length == 0) return;
-
-    // 密码框：加密后写入 lockPasscodeEnc，绝不把明文写进偏好域。
-    if ([key isEqualToString:kAxsPasscodeInputKey]) {
-        NSString *plain = [value isKindOfClass:[NSString class]] ? [(NSString *)value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
-        NSError *error = nil;
-        BOOL ok;
-        if (plain.length == 0) {
-            // 输入为空：视为清除已存密码（与“清除已保存密码”按钮等价）。
-            ok = [AxsBtCallSpeakerPasscodeCrypto axs_savePasscode:nil error:&error];
-        } else {
-            ok = [AxsBtCallSpeakerPasscodeCrypto axs_savePasscode:plain error:&error];
-        }
-        if (!ok) {
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"密码未保存"
-                                                                           message:error.localizedDescription ?: @"加密写入失败，请重试。"
-                                                                    preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
-            [self presentViewController:alert animated:YES completion:nil];
-        } else {
-            [AxsBtCallSpeakerUI axs_hapticLight];
-            axs_rootLog([NSString stringWithFormat:@"锁屏密码已%@（密文长度=%lu，明文不记录）",
-                         plain.length ? @"加密保存" : @"清除",
-                         (unsigned long)[AxsBtCallSpeakerPasscodeCrypto axs_storedPasscode].length]);
-        }
-        // 无论成败都刷新输入框（成功后显示占位，避免明文留在框内）。
-        [self reloadSpecifiers];
-        return;
-    }
 
     NSError *error = nil;
     if (!axs_btcallspeaker_writePreference(key, value, &error)) {
@@ -574,6 +546,81 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     [AxsBtCallSpeakerUI axs_hapticLight];
+}
+
+#pragma mark - 锁屏密码：弹窗输入（系统安全文本框，绕开 PSTextFieldSpecifier 输入打断）
+
+/// 动态刷新“设置/修改锁屏密码”行的标题，让用户一眼看出是否已绑定。
+- (void)axs_refreshPasscodeRowLabel {
+    @try {
+        PSSpecifier *row = nil;
+        for (PSSpecifier *s in self.specifiers) {
+            if ([[s propertyForKey:PSIDKey] isEqualToString:kAxsPasscodeRowID]) { row = s; break; }
+        }
+        if (!row) return;
+        BOOL has = [AxsBtCallSpeakerPasscodeCrypto axs_hasPasscode];
+        NSString *label = has ? @"修改锁屏密码（已绑定）" : @"设置锁屏密码";
+        row.name = label;
+        @try { [self reloadSpecifier:row]; } @catch (__unused NSException *e) {}
+    } @catch (__unused NSException *e) {}
+}
+
+/// 点“设置/修改锁屏密码”：弹系统 UIAlertController，内含 secureTextEntry 输入框。
+/// 这是 iOS 上最稳的密码录入方式（标准组件、键盘正常、不依赖 PS 文本框 cell 生命周期）。
+- (void)axs_presentPasscodeInputAlert {
+    [AxsBtCallSpeakerUI axs_hapticLight];
+    BOOL has = [AxsBtCallSpeakerPasscodeCrypto axs_hasPasscode];
+
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:has ? @"修改锁屏密码" : @"设置锁屏密码"
+                                            message:@"输入手机当前的锁屏密码，仅以 AES 加密保存在本机，用于锁屏来电时自动解锁。不会写入任何日志。"
+                                     preferredStyle:UIAlertControllerStyleAlert];
+
+    __weak typeof(self) weakSelf = self;
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.secureTextEntry = YES;
+        tf.placeholder = @"输入锁屏密码";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        tf.keyboardType = UIKeyboardTypeDefault; // 兼容数字/字母数字混合密码
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+
+    UIAlertAction *save = [UIAlertAction actionWithTitle:@"保存"
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(__unused UIAlertAction *action) {
+        UITextField *tf = alert.textFields.firstObject;
+        NSString *plain = [tf.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (plain.length == 0) {
+            [weakSelf axs_showPasscodeAlertWithTitle:@"密码为空"
+                                             message:@"请输入锁屏密码；若要清除已保存的密码，请点下方“清除已保存密码”。"];
+            return;
+        }
+        NSError *error = nil;
+        BOOL ok = [AxsBtCallSpeakerPasscodeCrypto axs_savePasscode:plain error:&error];
+        if (!ok) {
+            [weakSelf axs_showPasscodeAlertWithTitle:@"密码未保存"
+                                             message:error.localizedDescription ?: @"加密写入失败，请重试。"];
+            return;
+        }
+        [AxsBtCallSpeakerUI axs_hapticSuccess];
+        axs_rootLog([NSString stringWithFormat:@"锁屏密码已加密保存（密文长度=%lu，明文不记录）。",
+                     (unsigned long)[AxsBtCallSpeakerPasscodeCrypto axs_storedPasscode].length]);
+        [weakSelf axs_refreshPasscodeRowLabel];
+        [AxsBtCallSpeakerUI axs_showToast:@"锁屏密码已保存"];
+    }];
+    [alert addAction:save];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    // 让保存按钮在输入为空时也可点（点击后给提示），避免用户以为卡死；不做 enabled 绑定。
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)axs_showPasscodeAlertWithTitle:(NSString *)title message:(NSString *)message {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:message
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
 }
 
 #pragma mark - 清除锁屏密码（二次确认）
