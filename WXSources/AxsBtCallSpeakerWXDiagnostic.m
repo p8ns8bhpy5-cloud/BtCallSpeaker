@@ -9,7 +9,7 @@
 #import <sys/sysctl.h>
 
 // 微信版版本号（仅日志展示，不影响 control/CI 版本）。
-static NSString *const kAxsWXDiagVersion = @"1.7.0-33-wechat-speaker";
+static NSString *const kAxsWXDiagVersion = @"1.7.0-34-wechat-speaker";
 static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
 
 // 私有 MPAVRoutingController 枚举总开关。
@@ -85,6 +85,7 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
 
 - (void)axs_bootstrap {
     [self axs_openLog];
+    [self axs_writeBootMarker];
     [self axs_log:@"================ 微信路由诊断版 %@ 已注入 ================", kAxsWXDiagVersion];
     [self axs_log:@"进程=%@ PID=%d 镜像=%s",
                   [NSProcessInfo processInfo].processName ?: @"?",
@@ -195,6 +196,7 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
         self.speakerForced = NO;
         self.earpieceForced = NO;
         [self axs_dumpAudioSession:@"通话建立"];
+        [self axs_logBluetoothMatchDiagnostic];
         [self axs_probeWeChatVoIPClasses];
         // 私有路由控制器枚举延迟 0.6s，等通话音频链路稳定后再做，避免在通话建立瞬间触碰私有类。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
@@ -204,6 +206,12 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
         // 通话建立后立即尝试一次免提（此时蓝牙 HFP 可能还在协商，守护会持续补）。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
+            [self axs_routeGuardTick];
+        });
+        // HFP 协商窗口（1.5s）后再补一次蓝牙匹配诊断 + 守护，覆盖端口晚到的情况。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [self axs_logBluetoothMatchDiagnostic];
             [self axs_routeGuardTick];
         });
     } else if (!callActive && self.lastCallActive) {
@@ -963,12 +971,20 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
 
 - (NSArray<NSString *> *)axs_logCandidates {
     NSString *home = NSHomeDirectory();
-    // 顺序：先尝试与主 dylib 合并的全局路径（越狱环境通常可写），
-    // 再兜底微信沙盒内 Documents/tmp（沙盒一定可写，Filza 可直接进入微信容器取）。
+    // 对齐参考插件 wxcallmute 在微信进程验证过的多路径策略：
+    // 越狱环境下微信进程通常可写 /var/mobile/Documents、/var/mobile/Library/Logs、
+    // /var/jb/tmp、/tmp；同时兜底微信沙盒 Documents/tmp（一定可写）。
+    // 注意：/var/mobile/Library/BtCallSpeaker.log 是主 dylib（SpringBoard）的文件，
+    // 微信沙盒进程多半无权写，仅作尝试，不作为唯一来源。
     return @[
+        @"/var/mobile/Documents/BtCallSpeakerWX.log",
+        @"/var/mobile/Library/Logs/BtCallSpeakerWX.log",
+        @"/var/jb/tmp/BtCallSpeakerWX.log",
+        @"/tmp/BtCallSpeakerWX.log",
+        @"/var/mobile/Library/BtCallSpeakerWX.log",
         @"/var/mobile/Library/BtCallSpeaker.log",
-        @"/var/mobile/Media/BtCallSpeaker.log",
-        @"/var/mobile/BtCallSpeaker.log",
+        @"/var/mobile/Media/BtCallSpeakerWX.log",
+        @"/var/mobile/BtCallSpeakerWX.log",
         [home stringByAppendingPathComponent:@"Documents/BtCallSpeakerWX.log"],
         [home stringByAppendingPathComponent:@"tmp/BtCallSpeakerWX.log"],
         NSTemporaryDirectory() ? [NSTemporaryDirectory() stringByAppendingPathComponent:kAxsWXLogFileName] : @"",
@@ -979,22 +995,99 @@ static const NSInteger kAxsWXMaxGuardCorrections = 160; // 单次通话最多纠
     NSArray<NSString *> *candidates = [self axs_logCandidates];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSMutableArray<NSString *> *writable = [NSMutableArray array];
+    NSMutableArray<NSString *> *failed = [NSMutableArray array];
     for (NSString *path in candidates) {
         if (path.length == 0 || [seen containsObject:path]) continue;
         [seen addObject:path];
         @try {
             NSString *dir = [path stringByDeletingLastPathComponent];
-            [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSError *dirErr = nil;
+            [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&dirErr];
             if (![fm fileExistsAtPath:path]) {
-                [[NSData data] writeToFile:path options:NSDataWritingAtomic error:nil];
+                NSError *wErr = nil;
+                [[NSData data] writeToFile:path options:NSDataWritingAtomic error:&wErr];
+                if (wErr) [failed addObject:[NSString stringWithFormat:@"%@(建文件失败:%@)", path, wErr.localizedDescription]];
             }
             NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
             if (h) {
-                // 每个可写路径都保留一个句柄，实现双写；不提前 return。
+                // 每个可写路径都保留一个句柄，实现多写；不提前 return。
                 [self.logHandles addObject:h];
                 [self.logPaths addObject:path];
+                [writable addObject:path];
+            } else {
+                [failed addObject:[NSString stringWithFormat:@"%@(无法打开句柄)", path]];
             }
-        } @catch (__unused NSException *e) {}
+        } @catch (NSException *e) {
+            [failed addObject:[NSString stringWithFormat:@"%@(异常:%@)", path, e.name]];
+        }
+    }
+    // 把路径可写性记录到沙盒日志（此时至少沙盒 Documents 一定可写，能看到这条）。
+    if (writable.count) {
+        NSLog(@"[BtCallSpeakerWX] 可写日志路径: %@", writable);
+    }
+    if (failed.count) {
+        NSLog(@"[BtCallSpeakerWX] 不可写路径: %@", failed);
+    }
+}
+
+/// 写一个 BOOT 标记文件到多个易找位置，用户用 Filza 看到它即证明微信 dylib 已注入。
+- (void)axs_writeBootMarker {
+    @try {
+        NSString *wxVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+        NSString *body = [NSString stringWithFormat:
+                          @"BtCallSpeaker WX dylib injected OK\nversion=%@\ntime=%@\npid=%d\nwechat=%@(%@)\nbundle=%@\n",
+                          kAxsWXDiagVersion,
+                          [NSDate date],
+                          [NSProcessInfo processInfo].processIdentifier,
+                          wxVer,
+                          [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?",
+                          [[NSBundle mainBundle] bundleIdentifier] ?: @"?"];
+        NSData *data = [body dataUsingEncoding:NSUTF8StringEncoding];
+        NSArray *paths = @[
+            @"/var/mobile/Documents/BtCallSpeakerWX_BOOT.txt",
+            @"/var/mobile/Library/Logs/BtCallSpeakerWX_BOOT.txt",
+            @"/var/jb/tmp/BtCallSpeakerWX_BOOT.txt",
+            @"/tmp/BtCallSpeakerWX_BOOT.txt",
+            [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/BtCallSpeakerWX_BOOT.txt"],
+        ];
+        for (NSString *p in paths) {
+            @try {
+                [[NSFileManager defaultManager] createDirectoryAtPath:[p stringByDeletingLastPathComponent]
+                                          withIntermediateDirectories:YES attributes:nil error:nil];
+                [data writeToFile:p options:NSDataWritingAtomic error:nil];
+            } @catch (__unused NSException *e) {}
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+/// 通话建立时的蓝牙匹配诊断：把“配置了哪些已设置设备”和“当前实际蓝牙端口”都打出来，
+/// 即使没命中也能看出是没连蓝牙、名字不匹配、还是偏好没读到。
+- (void)axs_logBluetoothMatchDiagnostic {
+    @try {
+        NSDictionary *prefs = axs_btcallspeaker_readPreferences();
+        NSDictionary *policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : @{};
+        NSDictionary *names = [prefs[@"deviceNames"] isKindOfClass:[NSDictionary class]] ? prefs[@"deviceNames"] : @{};
+
+        NSMutableArray<NSString *> *cfg = [NSMutableArray array];
+        for (id key in policies) {
+            NSString *nm = names[key];
+            [cfg addObject:[NSString stringWithFormat:@"%@(%@)=%@",
+                            [nm isKindOfClass:[NSString class]] && [(NSString *)nm length] ? nm : @"<无名>",
+                            key, policies[key]]];
+        }
+        NSArray<NSString *> *ports = [self axs_currentBluetoothPortNames];
+        NSString *matched = [self axs_matchConfiguredBluetoothDevice];
+
+        [self axs_log:@"[蓝牙诊断] 已设置设备 %lu 台: %@",
+                      (unsigned long)policies.count,
+                      cfg.count ? [cfg componentsJoinedByString:@"; "] : @"<空——设置页未勾选任何设备>"];
+        [self axs_log:@"[蓝牙诊断] 当前 AVAudioSession 蓝牙端口 %lu 个: %@",
+                      (unsigned long)ports.count,
+                      ports.count ? [ports componentsJoinedByString:@", "] : @"<无——通话时蓝牙未连接或 HFP 未建立>"];
+        [self axs_log:@"[蓝牙诊断] 匹配结果: %@", matched.length ? matched : @"未命中（不触发免提）"];
+    } @catch (NSException *e) {
+        [self axs_log:@"[蓝牙诊断] 异常: %@", e];
     }
 }
 
