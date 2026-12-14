@@ -728,7 +728,8 @@ static void axs_wxVideoCallback(CFNotificationCenterRef center, void *observer,
         __block NSInteger ticks = 0;
         NSInteger maxTicks = (NSInteger)(kAxsUnlockWaitTimeout / kAxsUnlockPollInterval);
         __weak typeof(self) weakSelf = self;
-        void (^poll)(void) = ^{
+        __block void (^poll)(void) = nil;
+        void (^pollInner)(void) = ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
             ticks++;
@@ -750,6 +751,7 @@ static void axs_wxVideoCallback(CFNotificationCenterRef center, void *observer,
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAxsUnlockPollInterval * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), poll);
         };
+        poll = pollInner;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAxsUnlockPollInterval * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), poll);
     } @catch (NSException *e) {
