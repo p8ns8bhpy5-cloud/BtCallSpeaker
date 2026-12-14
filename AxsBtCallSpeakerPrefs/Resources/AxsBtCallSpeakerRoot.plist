@@ -70,8 +70,10 @@
 			<string>com.axs.btcallspeaker</string>
 			<key>isSecure</key>
 			<true/>
-			<key>keyboardType</key>
-			<string>NumberPad</string>
+			<key>autocapitalizationType</key>
+			<string>None</string>
+			<key>autocorrectionType</key>
+			<string>No</string>
 			<key>placeholder</key>
 			<string>输入手机锁屏密码</string>
 		</dict>
