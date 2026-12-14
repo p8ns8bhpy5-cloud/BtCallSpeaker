@@ -9,7 +9,7 @@
 #import <sys/sysctl.h>
 
 // 微信版版本号（仅日志展示，不影响 control/CI 版本）。
-static NSString *const kAxsWXDiagVersion = @"1.7.0-38-wechat-speaker";
+static NSString *const kAxsWXDiagVersion = @"1.7.0-39-wechat-speaker";
 static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
 
 // 私有 MPAVRoutingController 枚举总开关。
@@ -142,11 +142,13 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
                name:UIApplicationDidBecomeActiveNotification
              object:nil];
 
-    // 1.5) 贴耳接近传感器：微信启动后即常开（与 36 版一致）。
-    //      37 版曾改为“通话建立才开、结束即关”，真机出现贴耳不息屏/不切换；传感器本身
-    //      低功耗，且微信通话本就需要，为保证贴耳熄屏与路由切换稳定，恢复进程内常开。
-    //      省电主要靠自适应轮询降频（见下方 pollTimer），不再用传感器启停换取微小耗电。
-    [self axs_startProximityMonitoring];
+    // 1.5) 贴耳接近传感器：不在微信启动时常开，改为“语音通话建立时按需开启、结束即关”。
+    //      真机实证（v1.7.0-38）：进程启动即常开时，微信 VoIP 音频会话在通话建立瞬间切换，
+    //      已处于 YES 的传感器不会重新走 NO→YES 激活，导致整通电话收不到
+    //      UIDeviceProximityStateDidChangeNotification（贴耳无反应、不熄屏）；而 v1.7.0-37
+    //      “通话建立才开”在多通电话上都能稳定收到 covered 事件。故恢复按需开启，
+    //      并在通话中由 routeGuardTick 每秒保活 + 轮询 proximityState 兜底（见 axs_ensure...）。
+    //      视频通话（VideoChat）不启用贴耳，保持微信默认免提（用户确认视频贴耳不熄屏即可）。
 
     // 2) 启动基线只做公开 API 的 AVAudioSession 快照（微信自身也在用，安全）。
     //    私有 MPAVRoutingController 枚举与微信私有类方法枚举延后到“通话建立后”，
@@ -236,8 +238,24 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
         [self axs_log:@"通话建立配置通道明细: %@", self.axs_configSourceDetail ?: @"?"];
         [self axs_dumpAudioSession:@"通话建立"];
         [self axs_logBluetoothMatchDiagnostic];
-        // 传感器进程内常开（install 已启动），这里幂等兜底，确保通话瞬间一定在监听。
-        [self axs_startProximityMonitoring];
+        // 贴耳传感器：仅语音通话在通话音频会话建立后按需激活。
+        // 立即开一次，并在 0.3s/1.0s 后保活——微信 VoIP 模块在通话建立后才完成初始化，
+        // 可能把 proximityMonitoringEnabled 覆盖回 NO，延迟重开可对抗该时序。
+        // 视频通话（VideoChat）不启用贴耳，保持免提现状（用户确认视频贴耳不熄屏即可）。
+        if ([self axs_isVideoCall]) {
+            [self axs_log:@"[贴耳] 当前为视频通话（VideoChat），不启用贴耳切换，保持免提。"];
+        } else {
+            [self axs_ensureProximityMonitoringForCall];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                // 延迟块内复核：若 mode 已稳定为视频则不再保活（routeGuardTick 会负责关闭）。
+                if (![self axs_isVideoCall]) [self axs_ensureProximityMonitoringForCall];
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (![self axs_isVideoCall]) [self axs_ensureProximityMonitoringForCall];
+            });
+        }
         // 若通话建立时配置仍为空（SpringBoard 刚重启 / /tmp 被空镜像覆盖 / 沙盒未就绪），
         // 启动通话内自愈：反复请求镜像并延迟重读，镜像到达后立即重新匹配并免提。
         if (callPolicyCount == 0) {
@@ -268,9 +286,11 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
         [self axs_log:@"★★★ 微信通话/视频结束 ★★★"];
         [self axs_dumpAudioSession:@"通话结束"];
         self.lastRouteSignature = nil;
-        // 通话结束：恢复系统默认路由，复位守护状态。传感器保持进程内常开（不随通话关闭），
-        // 保证下一通电话贴耳熄屏/切换立即生效；同时递增代际，使本通电话未完成的自愈延迟块失效。
+        // 通话结束：恢复系统默认路由，复位守护状态；关闭贴耳传感器并移除通知（省电，且让下一通
+        // 语音通话重新走干净的 NO→YES 激活，规避“常开导致通话中收不到事件”的问题）。
+        // 同时递增代际，使本通电话未完成的自愈延迟块失效。
         self.configHealToken++;
+        [self axs_stopProximityMonitoring];
         [self axs_restoreRouteAfterCallEnd];
     }
     self.lastCallActive = callActive;
@@ -670,7 +690,12 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
         if (!ok || ovErr) {
             [self axs_log:@"[听筒] overrideOutputAudioPort(None) 失败 ok=%d err=%@", ok, ovErr];
         } else {
-            [self axs_log:@"[听筒] 已切回听筒（override None，贴耳）"];
+            // 记录 idleTimerDisabled：若微信通话界面禁用了系统自动锁屏，可据此判断“切了听筒仍不熄屏”
+            // 是否由微信侧常亮导致；proximityState 确认贴耳硬件状态；输出摘要确认是否真落到 Receiver。
+            [self axs_log:@"[听筒] 已切回听筒（override None，贴耳）idleTimerDisabled=%d proximityState=%d 当前输出=%@",
+                          [UIApplication sharedApplication].idleTimerDisabled,
+                          [UIDevice currentDevice].proximityState,
+                          [self axs_currentOutputSummary]];
         }
         self.lastOverrideAt = [NSDate date];
         self.earpieceForced = YES;
@@ -707,6 +732,18 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
         if (![self axs_boolPref:@"wechatSupport" default:YES]) return;
         if (![self axs_isCallActive]) return;
 
+        // 视频通话（VideoChat）不做贴耳切换，保持微信默认免提（用户确认视频贴耳不熄屏即可）；
+        // 语音通话（VoiceChat，含兜底判定的通话）每秒保活传感器并轮询 proximityState。
+        BOOL isVideoCall = [self axs_isVideoCall];
+        if (isVideoCall) {
+            // 上升沿若因 mode 尚未切换而误开传感器，mode 稳定后在此关闭（仅在开着时执行一次，不刷屏）。
+            if (self.proximityMonitoring || self.proximityObserverInstalled) {
+                [self axs_stopProximityMonitoring];
+            }
+        } else {
+            [self axs_ensureProximityMonitoringForCall];
+        }
+
         // 命中已设置蓝牙设备（粘性：本轮通话一旦命中，即使 HFP 短暂协商消失也保持）。
         NSString *matched = self.lockedMatchedName;
         if (matched.length == 0) {
@@ -731,8 +768,8 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
             return;
         }
 
-        // 贴耳优先：贴耳时强制听筒；拿开时强制扬声器。
-        BOOL wantEarpiece = (self.proximityMonitoring && self.proximityCovered);
+        // 贴耳优先（仅语音通话）：贴耳时强制听筒；拿开时强制扬声器。视频通话恒为扬声器方向。
+        BOOL wantEarpiece = (!isVideoCall) && (self.proximityMonitoring && self.proximityCovered);
         BOOL satisfied = wantEarpiece ? [self axs_isReceiverOutputActive] : [self axs_isSpeakerOutputActive];
         if (satisfied) return;
 
@@ -759,20 +796,39 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
 
 #pragma mark - 接近传感器（贴耳回听筒）
 
-- (void)axs_startProximityMonitoring {
+/// 通话中持续确保接近传感器可用（幂等，可被上升沿/延迟块/每秒守护重复调用）。
+/// 真机根因（v1.7.0-38 日志）：微信 VoIP 音频会话建立/扬声器模式下，系统或微信可能把
+/// proximityMonitoringEnabled 置回 NO，且 UIDeviceProximityStateDidChangeNotification 停止投递；
+/// 本方法每次都核对“实际”开关并在被关时重新 NO→YES 激活，同时主动轮询 proximityState
+/// 作为通知丢失时的兜底。正常状态下静默，仅在首次启动/被重开/轮询到变化时写日志。
+- (void)axs_ensureProximityMonitoringForCall {
     if (![self axs_boolPref:@"proximityToEarpiece" default:YES]) {
-        [self axs_log:@"贴耳功能已关闭（proximityToEarpiece=0），不启用传感器。"];
         return;
     }
-    if (self.proximityMonitoring) return;
     @try {
         UIDevice *dev = [UIDevice currentDevice];
-        dev.proximityMonitoringEnabled = YES;
-        if (!dev.isProximityMonitoringEnabled) {
-            [self axs_log:@"贴耳：接近传感器在微信进程不可用（isProximityMonitoringEnabled=NO），跳过。"];
-            return;
+        BOOL actualEnabled = dev.isProximityMonitoringEnabled;
+        if (!actualEnabled) {
+            // 传感器被关闭（首次或被微信/系统覆盖）：重新激活。
+            dev.proximityMonitoringEnabled = YES;
+            BOOL nowEnabled = dev.isProximityMonitoringEnabled;
+            if (nowEnabled) {
+                if (!self.proximityMonitoring) {
+                    [self axs_log:@"贴耳监控已启动（语音通话按需开启），当前 proximityState=%d", dev.proximityState];
+                } else {
+                    [self axs_log:@"[贴耳] 通话中检测到传感器被关闭，已重新开启（proximityState=%d）", dev.proximityState];
+                }
+                self.proximityMonitoring = YES;
+            } else {
+                [self axs_log:@"[贴耳] 重新开启传感器失败（isProximityMonitoringEnabled 仍为 NO）"];
+                return;
+            }
+        } else if (!self.proximityMonitoring) {
+            // 实际已开但本地标志丢失（理论上少见），补齐标志。
+            self.proximityMonitoring = YES;
         }
-        self.proximityMonitoring = YES;
+
+        // 确保通知观察者已注册（双保险，防止历史上被移除）。
         if (!self.proximityObserverInstalled) {
             [[NSNotificationCenter defaultCenter] addObserver:self
                                                      selector:@selector(axs_onProximityStateChanged:)
@@ -780,11 +836,18 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
                                                        object:nil];
             self.proximityObserverInstalled = YES;
         }
-        // 接通瞬间若已贴耳，立即同步状态（不必等下一次状态变化通知）。
-        self.proximityCovered = dev.proximityState;
-        [self axs_log:@"贴耳监控已启动（通话中按需开启），当前 proximityState=%d", dev.proximityState];
+
+        // 主动轮询当前贴耳状态：即使系统通知被抑制，每秒守护也能感知并触发切换。
+        BOOL state = dev.proximityState;
+        if (state != self.proximityCovered) {
+            self.proximityCovered = state;
+            [self axs_log:@"[贴耳] 轮询检测到状态变化 covered=%d（通知可能被抑制）", state];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self axs_routeGuardTick];
+            });
+        }
     } @catch (NSException *e) {
-        [self axs_log:@"贴耳监控启动异常: %@", e];
+        [self axs_log:@"[贴耳] 保活/轮询异常: %@", e];
     }
 }
 
@@ -841,6 +904,28 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
         }
     } @catch (__unused NSException *e) {}
     return NO;
+}
+
+/// 当前是否为微信语音通话（PlayAndRecord + VoiceChat）。贴耳切听筒/熄屏只对语音生效。
+- (BOOL)axs_isVoiceCall {
+    @try {
+        AVAudioSession *s = [AVAudioSession sharedInstance];
+        return [[s category] isEqualToString:AVAudioSessionCategoryPlayAndRecord] &&
+               [[s mode] isEqualToString:AVAudioSessionModeVoiceChat];
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
+/// 当前是否为微信视频通话（PlayAndRecord + VideoChat）。视频保持免提，不做贴耳干预。
+- (BOOL)axs_isVideoCall {
+    @try {
+        AVAudioSession *s = [AVAudioSession sharedInstance];
+        return [[s category] isEqualToString:AVAudioSessionCategoryPlayAndRecord] &&
+               [[s mode] isEqualToString:AVAudioSessionModeVideoChat];
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
 }
 
 #pragma mark - 通知
