@@ -57,6 +57,7 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
 @property (nonatomic, assign) BOOL voipClassesProbed;            // 微信 VoIP 私有类/方法探测每进程只做一次
 @property (nonatomic, assign) NSInteger configHealToken;        // 通话中配置自愈代际：新通话使旧延迟块失效
 @property (nonatomic, assign) BOOL lockVideoHookInstalled;     // 锁屏视频来电/接听观察 hook 只装一次
+@property (nonatomic, assign) NSUInteger lockVideoHookCount;   // 实际安装的观察 hook 数量（bootstrap 后落盘）
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *lockVideoDedup; // 来电/接听 Darwin 去重
 @end
 
@@ -187,9 +188,11 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
     [self axs_log:@"省电轮询已启用：前台空闲 %.0fs / 后台空闲 %.0fs / 通话中 %.0fs（路由通知即时唤醒）。",
                   kAxsWXIdlePollInterval, kAxsWXBackgroundIdlePollInterval, kAxsWXActivePollInterval];
 
-    // 4) 锁屏微信视频来电/接听观察 hook 已在 axs_start 的 0.1s 早期任务安装（幂等），
-    //    这里仅在 bootstrap 后补一次枚举日志（早期日志文件可能尚未打开）。
+    // 4) 锁屏微信视频来电/接听观察 hook 已在 axs_start 的 0.1s 早期任务安装（幂等）。
+    //    此时日志文件已打开，补做一次 VoIP 类/方法枚举并落盘（早期安装时日志句柄尚未就绪）。
     [self axs_installLockVideoObserver];
+    [self axs_logLockVideoHookSummary];
+    [self axs_enumerateVoipClassesForLockVideo];
 
     [self axs_log:@"诊断监听已安装：AVAudioSession 路由通知 + 1s 轮询（只读，不切换路由）。"];
 }
@@ -206,8 +209,8 @@ static NSString *const kAxsWXLockVideoAccept    = @"com.axs.btcallspeaker.lock-v
     self.lockVideoHookInstalled = YES;
     self.lockVideoDedup = [NSMutableDictionary dictionary];
 
-    // 先枚举当前微信版本的 VoIP 类/方法，确认参考插件的 selector 是否仍存在（真机版本可能不同）。
-    [self axs_enumerateVoipClassesForLockVideo];
+    // 注意：本方法可能在 ctor 后 0.1s 早期执行（日志文件尚未打开），这里只做纯 runtime hook 安装，
+    // 不做文件日志枚举；VoIP 类/方法枚举改在 bootstrap（axs_openLog 之后）由 axs_logLockVideoVoipClasses 执行。
 
     // 安装“观察型” hook：仅对签名简单的单 id 参数方法替换 IMP，replacement 只记录并无条件放行原 IMP。
     NSArray<NSString *> *incomingSels = @[
@@ -274,7 +277,14 @@ static NSString *const kAxsWXLockVideoAccept    = @"com.axs.btcallspeaker.lock-v
         }
         free(methods);
     }
-    [self axs_log:@"[锁屏视频] 观察 hook 安装完成，共 %lu 个方法（只记录+放行，不改变微信行为）。", (unsigned long)installed];
+    self.lockVideoHookCount = installed;
+    // 早期 0.1s 安装时日志文件可能未打开，这里先 NSLog；bootstrap 后会再落盘一条汇总。
+    NSLog(@"[BtCallSpeakerWX] [锁屏视频] 观察 hook 安装完成，共 %lu 个方法。", (unsigned long)installed);
+}
+
+- (void)axs_logLockVideoHookSummary {
+    [self axs_log:@"[锁屏视频] 观察 hook 已安装 %lu 个方法（只记录+放行，不改变微信行为）；来电/接听将发 Darwin 给 SpringBoard。",
+                  (unsigned long)self.lockVideoHookCount];
 }
 
 // 通用观察 hook 安装：为每个 (类,selector) 保存独立 orig IMP，replacement 统一走 C 函数并沿继承链反查。
