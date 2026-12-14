@@ -4,6 +4,7 @@
 #import "AxsBtCallSpeakerBluetooth.h"
 #import "AxsBtCallSpeakerDeviceStore.h"
 #import "AxsBtCallSpeakerCallRoute.h"
+#import "AxsBtCallSpeakerLockUnlock.h"
 
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -152,6 +153,14 @@ static void axs_requestConfigMirrorDarwinCallback(CFNotificationCenterRef center
     return isWX;
 }
 
+- (BOOL)axs_isSpringBoardProcess {
+    // 主 dylib filter 注入 com.apple.springboard；SB 的 bundleIdentifier 即 com.apple.springboard，
+    // 进程名通常为 SpringBoard。InCallService/电话进程不会命中，避免在错误进程调用解锁 API。
+    NSString *bid = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
+    NSString *pname = [NSProcessInfo processInfo].processName ?: @"";
+    return [bid isEqualToString:@"com.apple.springboard"] || [pname isEqualToString:@"SpringBoard"];
+}
+
 - (void)axs_bootstrap {
     // 1) ctor 阶段只做安全的文件日志与进程信息记录，确保能判断 dylib 是否注入。
     [self axs_openLog];
@@ -207,6 +216,16 @@ static void axs_requestConfigMirrorDarwinCallback(CFNotificationCenterRef center
 
     [self axs_installNotifications];
     [self axs_installCallObserver];
+
+    // 锁屏微信视频来电自动解锁：仅 SpringBoard 进程启动（解锁 API 与锁屏 UI 都在 SB）。
+    // 与总开关解耦——即使免提总开关关闭，只要用户在面板单独开启锁屏视频功能，SB 仍需工作。
+    if ([self axs_isSpringBoardProcess]) {
+        BOOL lockVideoEnabled = [self axs_boolConfig:@"lockVideoAutoAnswer" default:NO];
+        [self axs_log:[NSString stringWithFormat:@"锁屏视频自动接听开关=%d（SpringBoard 进程）。", lockVideoEnabled]];
+        if (lockVideoEnabled) {
+            [[AxsBtCallSpeakerLockUnlock shared] axs_startInSpringBoard];
+        }
+    }
 
     // 微信进程：启动通话状态轮询（微信语音/视频不走系统 TU 蜂窝通道）。
     if ([self axs_isWeChatProcess]) {
@@ -459,6 +478,14 @@ static void axs_requestConfigMirrorDarwinCallback(CFNotificationCenterRef center
     // 偏好变更（总开关 / 自动切换 / 设备策略）均由各读取点实时生效。
     // 额外职责：面板写入后把最新配置镜像到 /tmp 与微信沙盒，供微信进程读取（微信沙盒读不到全局偏好）。
     [self axs_mirrorAndLogWithReason:@"偏好变更，已镜像配置"];
+
+    // 锁屏视频自动接听：用户在面板打开开关后，SpringBoard 常驻进程需免 respring 立即启动解锁模块。
+    if ([self axs_isSpringBoardProcess]) {
+        BOOL lockVideoEnabled = [self axs_boolConfig:@"lockVideoAutoAnswer" default:NO];
+        if (lockVideoEnabled) {
+            [[AxsBtCallSpeakerLockUnlock shared] axs_startInSpringBoard];
+        }
+    }
 }
 
 - (void)axs_onRefreshDevicesRequest {

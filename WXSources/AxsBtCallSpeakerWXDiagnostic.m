@@ -9,7 +9,7 @@
 #import <sys/sysctl.h>
 
 // 微信版版本号（仅日志展示，不影响 control/CI 版本）。
-static NSString *const kAxsWXDiagVersion = @"1.7.0-39-wechat-speaker";
+static NSString *const kAxsWXDiagVersion = @"1.7.0-40-lockvideo-probe";
 static NSString *const kAxsWXLogFileName = @"BtCallSpeaker.log";
 
 // 私有 MPAVRoutingController 枚举总开关。
@@ -56,6 +56,8 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
 @property (nonatomic, copy) NSString *axs_configSourceDetail;    // 各候选路径命中/失败明细（日志用）
 @property (nonatomic, assign) BOOL voipClassesProbed;            // 微信 VoIP 私有类/方法探测每进程只做一次
 @property (nonatomic, assign) NSInteger configHealToken;        // 通话中配置自愈代际：新通话使旧延迟块失效
+@property (nonatomic, assign) BOOL lockVideoHookInstalled;     // 锁屏视频来电/接听观察 hook 只装一次
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *lockVideoDedup; // 来电/接听 Darwin 去重
 @end
 
 @implementation AxsBtCallSpeakerWXDiagnostic
@@ -82,6 +84,21 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
 #pragma mark - 启动
 
 - (void)axs_start {
+    // 锁屏视频来电“观察 hook”必须尽早安装：锁屏来电由 PushKit 唤醒微信，来电 UI 可能在进程
+    // 启动后 1s 内出现，若等 1.5s 完整 bootstrap 会错过接听方法。该 hook 是纯 runtime 观察
+    // （只记录 + post Darwin + 无条件放行原 IMP），不读配置、不碰 UI/音频/文件，零行为改变，
+    // 故在 0.1s 主队列立即安装；真正的“自动解锁”由 SpringBoard 侧按开关门控。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            @try {
+                [self axs_installLockVideoObserver];
+            } @catch (NSException *e) {
+                NSLog(@"[BtCallSpeakerWX] 早期锁屏视频 hook 异常(已捕获): %@", e);
+            }
+        }
+    });
+
     // ctor 内只做一次延迟派发，所有文件/音频/私有类访问都等微信主界面起来后在主线程执行，
     // 最大限度避免注入早期（dyld/启动阶段）触碰任何可能导致闪退的子系统。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
@@ -170,7 +187,260 @@ static const NSTimeInterval kAxsWXBackgroundIdlePollInterval = 10.0;
     [self axs_log:@"省电轮询已启用：前台空闲 %.0fs / 后台空闲 %.0fs / 通话中 %.0fs（路由通知即时唤醒）。",
                   kAxsWXIdlePollInterval, kAxsWXBackgroundIdlePollInterval, kAxsWXActivePollInterval];
 
+    // 4) 锁屏微信视频来电/接听观察 hook 已在 axs_start 的 0.1s 早期任务安装（幂等），
+    //    这里仅在 bootstrap 后补一次枚举日志（早期日志文件可能尚未打开）。
+    [self axs_installLockVideoObserver];
+
     [self axs_log:@"诊断监听已安装：AVAudioSession 路由通知 + 1s 轮询（只读，不切换路由）。"];
+}
+
+#pragma mark - 锁屏微信视频来电/接听观察（1.7.0-40 探针）
+
+// 跨进程 Darwin 通知名（必须与 SB 侧 AxsBtCallSpeakerLockUnlock.h 完全一致）。
+static NSString *const kAxsWXLockVideoIncoming = @"com.axs.btcallspeaker.lock-video-incoming";
+static NSString *const kAxsWXLockVideoAccept    = @"com.axs.btcallspeaker.lock-video-accept";
+
+// 无条件安装观察 hook（纯只读、零行为改变）；是否真正解锁由 SB 侧 lockVideoAutoAnswer 门控。
+- (void)axs_installLockVideoObserver {
+    if (self.lockVideoHookInstalled) return;
+    self.lockVideoHookInstalled = YES;
+    self.lockVideoDedup = [NSMutableDictionary dictionary];
+
+    // 先枚举当前微信版本的 VoIP 类/方法，确认参考插件的 selector 是否仍存在（真机版本可能不同）。
+    [self axs_enumerateVoipClassesForLockVideo];
+
+    // 安装“观察型” hook：仅对签名简单的单 id 参数方法替换 IMP，replacement 只记录并无条件放行原 IMP。
+    NSArray<NSString *> *incomingSels = @[
+        @"onInviteMultiTalk:",
+        @"onEnterMultiTalk:",
+        @"onAcceptSubCallMultiTalk:",
+        @"onMultiTalkMainViewControllerAcceptWithGroup:",
+        @"reallyStartVideoVoipWithContact:",
+        @"reallyStartVoiceVoipWithContact:",
+        @"startVoipWithUsrName:",
+        @"openVideoWindowWithContext:",
+    ];
+    NSArray<NSString *> *acceptSels = @[
+        @"onAcceptSubCallMultiTalk:",
+        @"onMultiTalkMainViewControllerAcceptWithGroup:",
+        @"reallyStartVideoVoipWithContact:",
+        @"ilinkOpenWindowWithContact:msgWrap:isCaller:from:startInApp:isEarMode:isAudioMode:",
+    ];
+    NSSet<NSString *> *incomingSet = [NSSet setWithArray:incomingSels];
+    NSSet<NSString *> *acceptSet = [NSSet setWithArray:acceptSels];
+
+    NSArray<NSString *> *targetClasses = @[
+        @"VoipUIManager", @"VoIPViewController", @"VoIPTalkingView", @"VOIPMgr",
+        @"VoIPilinkMgr", @"VoipmpCoreNativeController", @"VOIPPluginEntryHelper",
+        @"WXVoIPAudioDeviceAppleImpl", @"MultiTalkViewController", @"MultiTalkMainViewController",
+        @"VoIPMainViewController", @"VoipVideoViewController",
+    ];
+
+    NSUInteger installed = 0;
+    for (NSString *className in targetClasses) {
+        Class cls = NSClassFromString(className);
+        if (!cls) continue;
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cls, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            Method m = methods[i];
+            SEL sel = method_getName(m);
+            NSString *selName = NSStringFromSelector(sel);
+            BOOL isIncoming = [incomingSet containsObject:selName];
+            BOOL isAccept = [acceptSet containsObject:selName];
+            if (!isIncoming && !isAccept) continue;
+
+            // 安全校验：只 hook 单参数（self/_cmd 之外恰好 1 个对象参数）的方法，
+            // 多参数方法（如 ilinkOpenWindowWithContact:... 7 参）签名复杂，探针版不 hook，仅枚举。
+            unsigned int argc = method_getNumberOfArguments(m);
+            if (argc != 3) {
+                [self axs_log:@"[锁屏视频] 跳过多参/非对象方法 %@ %@（argc=%u，探针不 hook）。",
+                    className, selName, argc];
+                continue;
+            }
+            char *type = method_copyArgumentType(m, 2);
+            NSString *argType = type ? [NSString stringWithUTF8String:type] : @"?";
+            if (type) free(type);
+            if (![argType hasPrefix:@"@"]) {
+                [self axs_log:@"[锁屏视频] 跳过非对象参数方法 %@ %@（argType=%@）。", className, selName, argType];
+                continue;
+            }
+
+            if ([self axs_installObservationHookForClass:cls selector:sel
+                                              className:className selName:selName
+                                               incoming:isIncoming accept:isAccept]) {
+                installed++;
+            }
+        }
+        free(methods);
+    }
+    [self axs_log:@"[锁屏视频] 观察 hook 安装完成，共 %lu 个方法（只记录+放行，不改变微信行为）。", (unsigned long)installed];
+}
+
+// 通用观察 hook 安装：为每个 (类,selector) 保存独立 orig IMP，replacement 统一走 C 函数并沿继承链反查。
+// 由于 replacement 需要携带“该方法属于来电还是接听”的标记，这里用关联对象 + 全局注册表管理。
+static NSMutableDictionary<NSString *, NSValue *> *axs_lockVideoOrigMap(void) {
+    static NSMutableDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ map = [NSMutableDictionary dictionary]; });
+    return map;
+}
+
+- (BOOL)axs_installObservationHookForClass:(Class)cls selector:(SEL)sel
+                                  className:(NSString *)className selName:(NSString *)selName
+                                   incoming:(BOOL)incoming accept:(BOOL)accept {
+    @try {
+        NSString *key = [NSString stringWithFormat:@"%@|%@", className, selName];
+        if (axs_lockVideoOrigMap()[key]) return YES; // 已装
+
+        Method m = class_getInstanceMethod(cls, sel);
+        if (!m) return NO;
+        IMP origIMP = method_getImplementation(m);
+        // 用 block 无法直接作为 IMP；这里用一个带上下文的 C 函数，通过 key 反查 orig 与标记。
+        // 为避免为每个方法动态生成函数，统一使用同一个 C replacement，orig 从 map 取，
+        // 标记从 selector 名推断（incoming/accept 集合在回调里再判一次）。
+        axs_lockVideoOrigMap()[key] = [NSValue valueWithPointer:origIMP];
+
+        IMP newIMP = (IMP)axs_lockVideoObservationIMP;
+        method_setImplementation(m, newIMP);
+
+        [self axs_log:@"[锁屏视频] 已 hook %@ %@（来电=%d 接听=%d）。", className, selName, incoming, accept];
+        return YES;
+    } @catch (NSException *e) {
+        [self axs_log:@"[锁屏视频] hook 安装异常 %@ %@：%@", className, selName, e.reason];
+        return NO;
+    }
+}
+
+// 沿继承链查找 (class,sel) 对应的原始 IMP（兼容子类继承父类方法、[self class] 为子类的情况）。
+static IMP axs_lockVideoFindOrigIMP(Class cls, SEL sel) {
+    NSString *selName = NSStringFromSelector(sel);
+    Class c = cls;
+    while (c) {
+        NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(c), selName];
+        NSValue *v = axs_lockVideoOrigMap()[key];
+        if (v) return [v pointerValue];
+        c = class_getSuperclass(c);
+    }
+    return NULL;
+}
+
+// 观察处理串行队列：微信 VoIP 回调可能来自任意线程，dedup/日志/Darwin 统一串行化，避免字典并发崩溃。
+static dispatch_queue_t axs_lockVideoObservationQueue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("com.axs.btcallspeaker.lockvideo-observe", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
+// 统一 replacement：签名 (id self, SEL _cmd, id arg)，仅适用于 argc==3、第 3 参为对象的方法。
+static void axs_lockVideoObservationIMP(id self, SEL _cmd, id arg) {
+    // 1) 先做只读快照 + 发 Darwin（异步到串行队列，绝不阻塞原方法；arg 由 ARC block 持有）。
+    @try {
+        NSString *selName = NSStringFromSelector(_cmd);
+        NSString *clsName = NSStringFromClass([self class]);
+        dispatch_async(axs_lockVideoObservationQueue(), ^{
+            @autoreleasepool {
+                @try {
+                    [AxsBtCallSpeakerWXDiagnostic.shared axs_handleLockVideoObservedClass:clsName
+                                                                                 selector:selName
+                                                                                      arg:arg];
+                } @catch (__unused NSException *e) {}
+            }
+        });
+    } @catch (__unused NSException *e) {}
+
+    // 2) 无条件放行原 IMP（沿继承链找到安装时保存的 orig，避免错调/漏调）。
+    IMP origIMP = axs_lockVideoFindOrigIMP(object_getClass(self), _cmd);
+    if (origIMP) {
+        ((void (*)(id, SEL, id))origIMP)(self, _cmd, arg);
+    } else {
+        // 极端情况下找不到 orig（理论上不会发生）：记录，避免方法丢失无感知。
+        @try {
+            [AxsBtCallSpeakerWXDiagnostic.shared axs_log:@"[锁屏视频] ⚠️ 未找到 %@ 的 orig IMP，已跳过放行（请反馈日志）。",
+                NSStringFromSelector(_cmd)];
+        } @catch (__unused NSException *e) {}
+    }
+}
+
+- (void)axs_handleLockVideoObservedClass:(NSString *)clsName selector:(NSString *)selName arg:(id)arg {
+    // 去重：同一方法 2s 内只记录/通知一次（微信可能连续回调）。
+    if (!self.lockVideoDedup) self.lockVideoDedup = [NSMutableDictionary dictionary];
+    NSString *dedupKey = [NSString stringWithFormat:@"%@|%@", clsName, selName];
+    NSDate *now = [NSDate date];
+    NSDate *last = self.lockVideoDedup[dedupKey];
+    if (last && [now timeIntervalSinceDate:last] < 2.0) return;
+    self.lockVideoDedup[dedupKey] = now;
+
+    BOOL isAccept = [selName containsString:@"Accept"] ||
+                     [selName containsString:@"reallyStartVideoVoip"] ||
+                     [selName containsString:@"startVoipWithUsrName"];
+    BOOL isIncoming = [selName containsString:@"Invite"] ||
+                      [selName containsString:@"EnterMultiTalk"] ||
+                      [selName containsString:@"onAcceptSubCall"];
+
+    NSString *argDesc = @"";
+    @try {
+        if ([arg isKindOfClass:[NSString class]]) {
+            argDesc = [NSString stringWithFormat:@" arg=%@", arg];
+        } else if (arg) {
+            argDesc = [NSString stringWithFormat:@" argClass=%@", NSStringFromClass([arg class])];
+        }
+    } @catch (__unused NSException *e) {}
+
+    NSString *kind = isAccept ? @"接听/发起" : (isIncoming ? @"来电/邀请" : @"其他");
+    [self axs_log:@"[锁屏视频] ★观测到 %@ %@%@（判定：%@）",
+                  clsName, selName, argDesc, kind];
+
+    // 发 Darwin 给 SpringBoard（SB 侧决定是否解锁）。
+    NSString *note = isAccept ? kAxsWXLockVideoAccept : kAxsWXLockVideoIncoming;
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+        (__bridge CFStringRef)note, NULL, NULL, TRUE);
+}
+
+// 枚举当前微信版本的 VoIP 相关类与方法（只读，确认真机 selector 与参考插件是否一致）。
+- (void)axs_enumerateVoipClassesForLockVideo {
+    @try {
+        NSArray<NSString *> *probeClasses = @[
+            @"VoipUIManager", @"VoIPViewController", @"VoIPTalkingView", @"VOIPMgr",
+            @"VoIPilinkMgr", @"VoipmpCoreNativeController", @"VOIPPluginEntryHelper",
+            @"WXVoIPAudioDeviceAppleImpl", @"MultiTalkViewController", @"MultiTalkMainViewController",
+        ];
+        NSMutableString *report = [NSMutableString stringWithString:@"[锁屏视频] 微信 VoIP 类/方法枚举：\n"];
+        for (NSString *className in probeClasses) {
+            Class cls = NSClassFromString(className);
+            if (!cls) {
+                [report appendFormat:@"  ✗ %@ 不存在\n", className];
+                continue;
+            }
+            [report appendFormat:@"  ✓ %@\n", className];
+            unsigned int count = 0;
+            Method *methods = class_copyMethodList(cls, &count);
+            NSMutableArray<NSString *> *names = [NSMutableArray array];
+            for (unsigned int i = 0; i < count; i++) {
+                NSString *sel = NSStringFromSelector(method_getName(methods[i]));
+                if ([sel.lowercaseString containsString:@"accept"] ||
+                    [sel.lowercaseString containsString:@"invite"] ||
+                    [sel.lowercaseString containsString:@"answer"] ||
+                    [sel.lowercaseString containsString:@"video"] ||
+                    [sel.lowercaseString containsString:@"voip"] ||
+                    [sel.lowercaseString containsString:@"multitalk"] ||
+                    [sel.lowercaseString containsString:@"hangup"] ||
+                    [sel.lowercaseString containsString:@"start"]) {
+                    [names addObject:sel];
+                }
+            }
+            free(methods);
+            for (NSString *n in [names sortedArrayUsingSelector:@selector(compare:)]) {
+                [report appendFormat:@"      - %@\n", n];
+            }
+        }
+        [self axs_log:@"%@", report];
+    } @catch (NSException *e) {
+        [self axs_log:@"[锁屏视频] 枚举异常：%@", e.reason];
+    }
 }
 
 #pragma mark - 配置快照

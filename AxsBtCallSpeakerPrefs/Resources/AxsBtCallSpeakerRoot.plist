@@ -37,7 +37,54 @@
 			<string>我的设备</string>
 		</dict>
 
-		<!-- 第三组：日志直达。点击由 RootListController 的 didSelect 接管，用 Filza 定位到具体日志文件；
+		<!-- 第三组：锁屏微信视频自动接听（探针版 1.7.0-40）。开关 + 锁屏密码安全输入框。
+		     密码经 AES 加密后存 lockPasscodeEnc，面板不回显明文；解锁在 SpringBoard 侧完成。 -->
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>锁屏视频自动接听</string>
+			<key>footerText</key>
+			<string>锁屏收到微信视频来电时，点一下接听，插件用绑定的锁屏密码自动解锁并接听。密码仅加密保存在本机，不会写入日志。当前为诊断版，需配合一次锁屏来电测试。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>启用锁屏视频自动接听</string>
+			<key>key</key>
+			<string>lockVideoAutoAnswer</string>
+			<key>defaults</key>
+			<string>com.axs.btcallspeaker</string>
+			<key>default</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTextFieldSpecifier</string>
+			<key>label</key>
+			<string>锁屏密码</string>
+			<key>key</key>
+			<string>lockPasscodeInput</string>
+			<key>defaults</key>
+			<string>com.axs.btcallspeaker</string>
+			<key>isSecure</key>
+			<true/>
+			<key>keyboardType</key>
+			<string>NumberPad</string>
+			<key>placeholder</key>
+			<string>输入手机锁屏密码</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>清除已保存密码</string>
+			<key>id</key>
+			<string>axsClearPasscodeRow</string>
+		</dict>
+
+		<!-- 第四组：日志直达。点击由 RootListController 的 didSelect 接管，用 Filza 定位到具体日志文件；
 		     不绑定偏好 key（纯动作行），右侧“Filza”由 willDisplayCell 注入。 -->
 		<dict>
 			<key>cell</key>

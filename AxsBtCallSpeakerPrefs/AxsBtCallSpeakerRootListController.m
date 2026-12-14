@@ -5,6 +5,7 @@
 #import "AxsBtCallSpeakerDeviceStore.h"
 #import "AxsBtCallSpeakerAddress.h"
 #import "AxsBtCallSpeakerDeviceEnumerator.h"
+#import "AxsBtCallSpeakerPasscodeCrypto.h"
 #import <Preferences/PSSpecifier.h>
 #import <UIKit/UIKit.h>
 
@@ -15,6 +16,10 @@ static NSString *const kAxsStatusKey = @"axs_status";
 static NSString *const kAxsPolicySpeaker = @"speaker";
 static NSString *const kAxsMainLogRowID = @"axsMainLogRow";
 static NSString *const kAxsWXLogRowID = @"axsWXLogRow";
+static NSString *const kAxsClearPasscodeRowID = @"axsClearPasscodeRow";
+// 面板密码输入框的 specifier key（不落明文，写入时加密为 lockPasscodeEnc）。
+static NSString *const kAxsPasscodeInputKey = @"lockPasscodeInput";
+static NSString *const kAxsPasscodeCipherKey = @"lockPasscodeEnc";
 
 // 插件主运行日志（SpringBoard/主 dylib 实际写入的第一候选，与 Sources/AxsBtCallSpeakerManager.m 对齐）。
 static NSString *const kAxsMainLogPrimaryPath = @"/var/mobile/Library/BtCallSpeaker.log";
@@ -378,6 +383,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             return;
         }
 
+        // 清除已保存的锁屏密码（二次确认，避免误触）。
+        if ([rowID isEqualToString:kAxsClearPasscodeRowID]) {
+            [tableView deselectRowAtIndexPath:indexPath animated:YES];
+            [self axs_confirmClearPasscode];
+            return;
+        }
+
         NSString *mac = [spec propertyForKey:kAxsMacKey];
         if ([mac isKindOfClass:[NSString class]] && mac.length > 0) {
             [tableView deselectRowAtIndexPath:indexPath animated:YES];
@@ -508,6 +520,13 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (id)readPreferenceValue:(PSSpecifier *)specifier {
     NSString *key = [specifier propertyForKey:PSKeyNameKey];
     if (key.length == 0) return nil;
+
+    // 密码输入框永不回显明文：已设置时返回占位提示（用空格占位，避免 PS 认为空而显示 placeholder），
+    // 实际密文存于 lockPasscodeEnc。用户重新输入即覆盖；清空输入并保存则删除。
+    if ([key isEqualToString:kAxsPasscodeInputKey]) {
+        return [AxsBtCallSpeakerPasscodeCrypto axs_hasPasscode] ? @"　　　　　　　　" : @"";
+    }
+
     id value = axs_btcallspeaker_readPreferences()[key] ?: [specifier propertyForKey:PSDefaultValueKey];
     return value;
 }
@@ -515,6 +534,34 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)setPreferenceValue:(id)value specifier:(PSSpecifier *)specifier {
     NSString *key = [specifier propertyForKey:PSKeyNameKey];
     if (key.length == 0) return;
+
+    // 密码框：加密后写入 lockPasscodeEnc，绝不把明文写进偏好域。
+    if ([key isEqualToString:kAxsPasscodeInputKey]) {
+        NSString *plain = [value isKindOfClass:[NSString class]] ? [(NSString *)value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
+        NSError *error = nil;
+        BOOL ok;
+        if (plain.length == 0) {
+            // 输入为空：视为清除已存密码（与“清除已保存密码”按钮等价）。
+            ok = [AxsBtCallSpeakerPasscodeCrypto axs_savePasscode:nil error:&error];
+        } else {
+            ok = [AxsBtCallSpeakerPasscodeCrypto axs_savePasscode:plain error:&error];
+        }
+        if (!ok) {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"密码未保存"
+                                                                           message:error.localizedDescription ?: @"加密写入失败，请重试。"
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+        } else {
+            [AxsBtCallSpeakerUI axs_hapticLight];
+            axs_rootLog([NSString stringWithFormat:@"锁屏密码已%@（密文长度=%lu，明文不记录）",
+                         plain.length ? @"加密保存" : @"清除",
+                         (unsigned long)[AxsBtCallSpeakerPasscodeCrypto axs_storedPasscode].length]);
+        }
+        // 无论成败都刷新输入框（成功后显示占位，避免明文留在框内）。
+        [self reloadSpecifiers];
+        return;
+    }
 
     NSError *error = nil;
     if (!axs_btcallspeaker_writePreference(key, value, &error)) {
@@ -527,6 +574,30 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     [AxsBtCallSpeakerUI axs_hapticLight];
+}
+
+#pragma mark - 清除锁屏密码（二次确认）
+
+- (void)axs_confirmClearPasscode {
+    if (![AxsBtCallSpeakerPasscodeCrypto axs_hasPasscode]) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"提示"
+                                                                       message:@"当前还没有保存锁屏密码。"
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清除锁屏密码"
+                                                                   message:@"确定删除已保存的锁屏密码吗？删除后锁屏视频自动接听将无法解锁。"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"清除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        [AxsBtCallSpeakerPasscodeCrypto axs_clearPasscode];
+        [AxsBtCallSpeakerUI axs_hapticLight];
+        axs_rootLog(@"锁屏密码已由用户清除（密文已删除）。");
+        [self reloadSpecifiers];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 #pragma mark - Filza 一键直达日志（插件主日志 + 微信通话日志）
