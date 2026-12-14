@@ -5,21 +5,28 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /// 跨进程 Darwin 通知名（微信进程 <-> SpringBoard）。
-/// 微信侧检测到“视频来电”或“用户点了接听”时 post；SB 侧监听并驱动解锁/诊断。
-extern NSString *const AxsLockVideoIncomingNotification; // 微信视频来电（锁屏/后台）
-extern NSString *const AxsLockVideoAcceptNotification;     // 用户在微信来电界面点了接听
-extern NSString *const AxsLockUnlockResultNotification;    // SB 解锁结果（回传给微信，可选）
+/// 方向严格区分，避免 SB 自发自收造成回环：
+///   WX -> SB : lock-video-incoming   微信视频来电（真邀请方法）
+///   SB -> WX : lock-video-accept     SB 解锁后下发“执行自动接听”指令（SB 会重发直到收到回执）
+///   WX -> SB : lock-video-answer-done 微信已成功点击接听（或观测到用户手动接听），SB 停止重发/收卡
+///   SB -> WX : lock-unlock-result    SB 解锁结果（回传给微信，可选）
+extern NSString *const AxsLockVideoIncomingNotification;
+extern NSString *const AxsLockVideoAcceptNotification;
+extern NSString *const AxsLockVideoAnswerDoneNotification;
+extern NSString *const AxsLockUnlockResultNotification;
 
-/// SpringBoard 锁屏视频来电：诊断 + 自动解锁（1.7.0-40 探针版）。
+/// SpringBoard 锁屏微信视频来电：系统横幅 hook 主触发 + 多源锁屏状态机 + 点按自动解锁接听（1.7.0-42）。
 ///
 /// 职责：
-///  1. 启动时枚举 SBLockScreenManager 的解锁/锁屏相关方法，确认真机 iOS17.0 签名；
-///  2. 监听 com.apple.springboard.lockstate，维护“是否锁屏”状态；
-///  3. 收到微信“接听”信号且处于锁屏时，用设置页绑定的密码调用系统私有解锁 API；
-///  4. 锁屏/来电时 dump 前台窗口与视图层级，用于判断来电界面是微信自绘还是系统通知；
+///  1. hook SBNotificationBannerDestination 的通知横幅入口，识别“微信视频通话”系统横幅（主触发，
+///     先快照后无条件放行原 IMP，绝不阻断系统横幅）；WX Darwin incoming 作为兜底汇聚；
+///  2. 多源融合判定锁屏（SBLockScreenManager 状态 + 密码 UI + SBCoverSheetWindow + 锁屏切换器
+///     SBMainSwitcherWindow + Darwin），避免单一 isUILocked 在切换器/横幅过渡态瞬时误判；
+///  3. 锁屏弹插件卡片，用户点“接听”后用设置页绑定密码调用系统私有解锁 API；
+///  4. 解锁成功后拉起微信并周期重发 accept 指令，直到收到 WX 的 answer-done 回执；
 ///  5. 全程只做观察与“用户点击接听后”的解锁，绝不阻断系统/微信原行为。
 ///
-/// 安全：密码只从加密偏好读取到内存，日志中只出现“已设置/未设置/长度/成功失败”，绝不打印明文。
+/// 安全：密码只从加密偏好读取到内存，日志中只出现“已设置/未设置/长度/成功失败/密钥指纹”，绝不打印明文。
 @interface AxsBtCallSpeakerLockUnlock : NSObject
 
 + (instancetype)shared;
@@ -27,7 +34,7 @@ extern NSString *const AxsLockUnlockResultNotification;    // SB 解锁结果（
 /// 由 Manager 在 SpringBoard 进程启动时调用（幂等）。
 - (void)axs_startInSpringBoard;
 
-/// 当前是否处于锁屏（SBLockScreenManager.isUILocked，失败回退 Darwin 状态）。
+/// 当前是否处于锁屏（多源稳健判定；非主线程仅做 SBLockScreenManager 简单查询兜底）。
 - (BOOL)axs_isLocked;
 
 /// 用已存储密码尝试解锁。reason 仅用于日志（如“微信接听”）。

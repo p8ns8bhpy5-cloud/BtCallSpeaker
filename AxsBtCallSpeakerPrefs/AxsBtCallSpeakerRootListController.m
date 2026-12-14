@@ -599,13 +599,22 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         NSError *error = nil;
         BOOL ok = [AxsBtCallSpeakerPasscodeCrypto axs_savePasscode:plain error:&error];
         if (!ok) {
+            axs_rootLog([NSString stringWithFormat:@"锁屏密码保存失败：%@；诊断=%@",
+                         error.localizedDescription ?: @"未知错误",
+                         [AxsBtCallSpeakerPasscodeCrypto axs_diagnosticInfo]]);
             [weakSelf axs_showPasscodeAlertWithTitle:@"密码未保存"
                                              message:error.localizedDescription ?: @"加密写入失败，请重试。"];
             return;
         }
+        NSDictionary *saveDiag = [AxsBtCallSpeakerPasscodeCrypto axs_lastSaveDiagnostic];
+        axs_rootLog([NSString stringWithFormat:
+                     @"锁屏密码已加密保存（密文长度=%@，明文长度=%@，同进程回读成功=%@，v2密钥指纹=%@）。\n  进程诊断=%@",
+                     saveDiag[@"cipherLength"] ?: @"?",
+                     saveDiag[@"plainLength"] ?: @"?",
+                     saveDiag[@"readbackOk"] ?: @"?",
+                     saveDiag[@"v2keyFP"] ?: @"?",
+                     [AxsBtCallSpeakerPasscodeCrypto axs_diagnosticInfo]]);
         [AxsBtCallSpeakerUI axs_hapticSuccess];
-        axs_rootLog([NSString stringWithFormat:@"锁屏密码已加密保存（密文长度=%lu，明文不记录）。",
-                     (unsigned long)[AxsBtCallSpeakerPasscodeCrypto axs_storedPasscode].length]);
         [weakSelf axs_refreshPasscodeRowLabel];
         [AxsBtCallSpeakerUI axs_showToast:@"锁屏密码已保存"];
     }];
