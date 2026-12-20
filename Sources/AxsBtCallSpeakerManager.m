@@ -1050,19 +1050,20 @@ static void axs_requestConfigMirrorDarwinCallback(CFNotificationCenterRef center
         return namePolicy;
     }
 
-    // 3) 降级：私有蓝牙栈与名称都无法匹配，但音频会话显示有蓝牙。
-    //    仅当用户只配置了一台设备时才采用其策略（此时连的蓝牙大概率就是它）；
-    //    配置了多台时无法区分具体是哪一台，保守不干预，避免把本该听筒的切到免提（反之亦然）。
+    // 3) 降级：仅在“当前蓝牙标识完全读不到”（BluetoothManager 空、音频会话端口名也为空）时才兜底。
+    //    若能读到端口名，但与已配置设备的名称/地址均不匹配，说明当前连接的蓝牙并非配置的那台，
+    //    不能套用其策略——历史多设备残留配置会误把免提/听筒套到另一台正在连接的蓝牙上。
     if ([self axs_isBluetoothConnectedViaAudioSession]) {
-        if (policies.count == 1) {
+        NSArray<NSString *> *portNames = [self axs_currentBluetoothPortNames];
+        if (portNames.count == 0 && policies.count == 1) {
             NSString *first = policies.allValues.firstObject;
             if ([first isKindOfClass:[NSString class]] && first.length) {
-                [self axs_log:[NSString stringWithFormat:@"BluetoothManager 未精确匹配，音频会话检测到蓝牙，仅配置一台，降级采用策略=%@", first]];
+                [self axs_log:[NSString stringWithFormat:@"蓝牙标识不可读，仅配置一台，降级采用策略=%@", first]];
                 return first;
             }
         } else {
-            [self axs_log:[NSString stringWithFormat:@"BluetoothManager 未精确匹配，音频会话虽有蓝牙，但已配置 %lu 台设备无法区分，保守不干预。",
-                          (unsigned long)policies.count]];
+            [self axs_log:[NSString stringWithFormat:@"当前蓝牙端口[%@]与已配置设备名称/地址均不匹配，保守不干预（已配置 %lu 台）。",
+                          [portNames componentsJoinedByString:@", "], (unsigned long)policies.count]];
         }
     }
 

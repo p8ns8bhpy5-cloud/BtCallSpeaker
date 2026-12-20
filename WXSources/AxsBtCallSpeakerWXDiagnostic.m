@@ -1304,7 +1304,7 @@ static void axs_lockVideoAcceptDarwinCallback(CFNotificationCenterRef center, vo
 
 /// 命中“已设置”的蓝牙设备：返回命中的端口显示名（用于日志/粘性），未命中返回 nil。
 /// 匹配规则：当前蓝牙端口名 与 偏好 deviceNames 中任一显示名 规范化后相等或互相包含；
-/// 若只配置了一台设备，则降级为“任意蓝牙端口即命中”（覆盖端口名与面板名不一致）。
+/// 名称不匹配即返回 nil（不做“单台任意蓝牙即命中”的降级，避免残留配置套到别的蓝牙上）。
 - (NSString *)axs_matchConfiguredBluetoothDevice {
     NSDictionary *prefs = [self axs_readConfig];
     NSDictionary *policies = [prefs[@"devicePolicies"] isKindOfClass:[NSDictionary class]] ? prefs[@"devicePolicies"] : nil;
@@ -1336,10 +1336,8 @@ static void axs_lockVideoAcceptDarwinCallback(CFNotificationCenterRef center, vo
         }
     }
 
-    // 2) 只配置一台时降级：任意蓝牙端口都视为它（HFP 协商期端口名可能缺失/变化）。
-    if (policies.count == 1) {
-        return portNames.firstObject;
-    }
+    // 2) 不再做“单台任意蓝牙端口即命中”的降级：端口名可读却与已配置设备名称不匹配时，
+    //    当前连接的很可能不是配置的那台（历史残留配置），保守返回 nil，避免误套用其策略。
     return nil;
 }
 
