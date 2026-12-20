@@ -4,7 +4,6 @@
 #import "AxsBtCallSpeakerBluetooth.h"
 #import "AxsBtCallSpeakerDeviceStore.h"
 #import "AxsBtCallSpeakerCallRoute.h"
-#import "AxsBtCallSpeakerLockUnlock.h"
 
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -153,14 +152,6 @@ static void axs_requestConfigMirrorDarwinCallback(CFNotificationCenterRef center
     return isWX;
 }
 
-- (BOOL)axs_isSpringBoardProcess {
-    // 主 dylib filter 注入 com.apple.springboard；SB 的 bundleIdentifier 即 com.apple.springboard，
-    // 进程名通常为 SpringBoard。InCallService/电话进程不会命中，避免在错误进程调用解锁 API。
-    NSString *bid = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
-    NSString *pname = [NSProcessInfo processInfo].processName ?: @"";
-    return [bid isEqualToString:@"com.apple.springboard"] || [pname isEqualToString:@"SpringBoard"];
-}
-
 - (void)axs_bootstrap {
     // 1) ctor 阶段只做安全的文件日志与进程信息记录，确保能判断 dylib 是否注入。
     [self axs_openLog];
@@ -196,6 +187,14 @@ static void axs_requestConfigMirrorDarwinCallback(CFNotificationCenterRef center
     // 保证微信进程在用户尚未打开设置页时也能读到最新设备策略。
     [self axs_mirrorAndLogWithReason:@"启动配置镜像"];
 
+    // 清理旧版本已废弃的“锁屏视频自动接听”开关与密码密文（本版本已移除整套解锁功能）。
+    for (NSString *legacyKey in @[@"lockVideoAutoAnswer", @"lockPasscodeEnc"]) {
+        @try {
+            NSError *legacyError = nil;
+            axs_btcallspeaker_writePreference(legacyKey, nil, &legacyError);
+        } @catch (__unused NSException *e) {}
+    }
+
     // 跨进程配置镜像请求观察者必须无条件安装（与总开关解耦）：即使 enabled=0 或启动早期
     // 误判为关闭，微信进程的自愈镜像请求也必须有人响应，否则微信会一直读到空配置。
     [self axs_installConfigMirrorObserver];
@@ -216,16 +215,6 @@ static void axs_requestConfigMirrorDarwinCallback(CFNotificationCenterRef center
 
     [self axs_installNotifications];
     [self axs_installCallObserver];
-
-    // 锁屏微信视频来电自动解锁：仅 SpringBoard 进程启动（解锁 API 与锁屏 UI 都在 SB）。
-    // 与总开关解耦——即使免提总开关关闭，只要用户在面板单独开启锁屏视频功能，SB 仍需工作。
-    if ([self axs_isSpringBoardProcess]) {
-        BOOL lockVideoEnabled = [self axs_boolConfig:@"lockVideoAutoAnswer" default:NO];
-        [self axs_log:[NSString stringWithFormat:@"锁屏视频自动接听开关=%d（SpringBoard 进程）。", lockVideoEnabled]];
-        if (lockVideoEnabled) {
-            [[AxsBtCallSpeakerLockUnlock shared] axs_startInSpringBoard];
-        }
-    }
 
     // 微信进程：启动通话状态轮询（微信语音/视频不走系统 TU 蜂窝通道）。
     if ([self axs_isWeChatProcess]) {
@@ -478,14 +467,6 @@ static void axs_requestConfigMirrorDarwinCallback(CFNotificationCenterRef center
     // 偏好变更（总开关 / 自动切换 / 设备策略）均由各读取点实时生效。
     // 额外职责：面板写入后把最新配置镜像到 /tmp 与微信沙盒，供微信进程读取（微信沙盒读不到全局偏好）。
     [self axs_mirrorAndLogWithReason:@"偏好变更，已镜像配置"];
-
-    // 锁屏视频自动接听：用户在面板打开开关后，SpringBoard 常驻进程需免 respring 立即启动解锁模块。
-    if ([self axs_isSpringBoardProcess]) {
-        BOOL lockVideoEnabled = [self axs_boolConfig:@"lockVideoAutoAnswer" default:NO];
-        if (lockVideoEnabled) {
-            [[AxsBtCallSpeakerLockUnlock shared] axs_startInSpringBoard];
-        }
-    }
 }
 
 - (void)axs_onRefreshDevicesRequest {
@@ -1050,21 +1031,12 @@ static void axs_requestConfigMirrorDarwinCallback(CFNotificationCenterRef center
         return namePolicy;
     }
 
-    // 3) 降级：仅在“当前蓝牙标识完全读不到”（BluetoothManager 空、音频会话端口名也为空）时才兜底。
-    //    若能读到端口名，但与已配置设备的名称/地址均不匹配，说明当前连接的蓝牙并非配置的那台，
-    //    不能套用其策略——历史多设备残留配置会误把免提/听筒套到另一台正在连接的蓝牙上。
+    // 3) 未匹配上即不干预：蓝牙地址/名称与任一已配置设备对不上时，不套用残留配置的策略，
+    //    避免把免提/听筒误套到另一台正在连接的蓝牙上（不做单台兜底）。
     if ([self axs_isBluetoothConnectedViaAudioSession]) {
         NSArray<NSString *> *portNames = [self axs_currentBluetoothPortNames];
-        if (portNames.count == 0 && policies.count == 1) {
-            NSString *first = policies.allValues.firstObject;
-            if ([first isKindOfClass:[NSString class]] && first.length) {
-                [self axs_log:[NSString stringWithFormat:@"蓝牙标识不可读，仅配置一台，降级采用策略=%@", first]];
-                return first;
-            }
-        } else {
-            [self axs_log:[NSString stringWithFormat:@"当前蓝牙端口[%@]与已配置设备名称/地址均不匹配，保守不干预（已配置 %lu 台）。",
-                          [portNames componentsJoinedByString:@", "], (unsigned long)policies.count]];
-        }
+        [self axs_log:[NSString stringWithFormat:@"当前蓝牙端口[%@]与已配置设备名称/地址均不匹配，不干预（已配置 %lu 台）。",
+                      [portNames componentsJoinedByString:@", "], (unsigned long)policies.count]];
     }
 
     [self axs_log:@"当前没有“已勾选”的蓝牙设备连接，保持系统默认路由，不干预。"];
